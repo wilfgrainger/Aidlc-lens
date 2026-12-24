@@ -1,0 +1,572 @@
+import { agentLabel, PHASES, titleFromSlug } from '../core/catalog';
+import type { Artifact, AttentionItem, FeedItem, IntentView, Snapshot, StageStatus, StageView } from '../core/types';
+
+/* The webview: renders one Snapshot. It holds no data of its own and can only ask the extension to open things. */
+
+declare function acquireVsCodeApi(): { postMessage(m: unknown): void; getState(): unknown; setState(s: unknown): void };
+const vscode = acquireVsCodeApi();
+
+type Tab = 'overview' | 'journey' | 'timeline' | 'decisions' | 'outputs' | 'guide';
+interface UiState {
+  tab: Tab;
+  stage?: string;
+  presenter: boolean;
+  filter: string;
+  showExcluded: boolean;
+  showSupporting: boolean;
+  query: string;
+}
+const saved = (vscode.getState() as Partial<UiState> | undefined) ?? {};
+const ui: UiState = { tab: 'overview', presenter: false, filter: 'all', showExcluded: false, showSupporting: false, query: '', ...saved };
+let snap: Snapshot | undefined;
+let mode: 'sidebar' | 'dashboard' = document.body.dataset.mode === 'sidebar' ? 'sidebar' : 'dashboard';
+const root = document.getElementById('app')!;
+
+/* ---------- helpers ---------- */
+
+const esc = (s: unknown) =>
+  String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
+const now = () => (snap?.demo ? snap.now : Date.now());
+
+function dur(ms: number): string {
+  const m = Math.round(ms / 60_000);
+  if (m < 1) return ms > 0 ? '<1m' : '0m';
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  if (h < 48) return `${h}h ${String(m % 60).padStart(2, '0')}m`;
+  return `${Math.floor(h / 24)}d ${h % 24}h`;
+}
+const ago = (t?: number) => (t === undefined ? '' : `${dur(Math.max(0, now() - t))} ago`);
+const clock = (t: number) => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+const day = (t: number) => new Date(t).toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long' });
+
+const ICON: Record<string, string> = {
+  done: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="currentColor"/><path d="M4.6 8.3l2.2 2.2 4.6-4.9" fill="none" stroke="var(--bg)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  active: '<svg viewBox="0 0 16 16" class="spin"><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-opacity=".25" stroke-width="2"/><path d="M8 2a6 6 0 0 1 6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
+  awaiting: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="currentColor"/><path d="M8 4.2v4.6" stroke="var(--bg)" stroke-width="1.9" stroke-linecap="round"/><circle cx="8" cy="11.4" r="1.1" fill="var(--bg)"/></svg>',
+  revising: '<svg viewBox="0 0 16 16"><path d="M13 8a5 5 0 1 1-1.6-3.7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M13.4 2.2v3.2h-3.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  pending: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  skipped: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="2.4 2.4"/><path d="M6 5.5l3 2.5-3 2.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  excluded: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.2" fill="currentColor"/></svg>',
+  file: '<svg viewBox="0 0 16 16"><path d="M4 1.8h5l3 3v9.4H4z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M9 1.8v3h3" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>',
+  star: '<svg viewBox="0 0 16 16"><path d="M8 1.6l1.9 4 4.4.6-3.2 3 .8 4.3L8 11.4l-3.9 2.1.8-4.3-3.2-3 4.4-.6z" fill="currentColor"/></svg>',
+  question: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.3" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M6.2 6.3a1.9 1.9 0 1 1 2.6 1.8c-.5.3-.8.6-.8 1.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="8" cy="11.4" r=".9" fill="currentColor"/></svg>',
+  pause: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.3" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M6.4 5.6v4.8M9.6 5.6v4.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>',
+  open: '<svg viewBox="0 0 16 16"><path d="M6 3H3v10h10v-3M9 3h4v4M13 3L7.5 8.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  screen: '<svg viewBox="0 0 16 16"><rect x="1.8" y="2.6" width="12.4" height="8.4" rx="1" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M5.5 13.6h5M8 11v2.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>',
+  close: '<svg viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>',
+};
+const icon = (name: string, cls = '') => `<span class="ic ${cls}">${ICON[name] ?? ''}</span>`;
+const statusIcon = (s: StageStatus) => icon(s, `st-${s}`);
+
+const STATUS_WORD: Record<StageStatus, string> = {
+  pending: 'Not started',
+  active: 'In progress',
+  awaiting: 'Waiting for approval',
+  revising: 'Being reworked',
+  done: 'Done',
+  skipped: 'Skipped',
+  excluded: 'Not in this plan',
+};
+
+const stageOf = (it: IntentView, slug?: string) => (slug ? it.stages.find((s) => s.slug === slug) : undefined);
+const readable = (a: Artifact) => a.kind === 'key' || a.kind === 'output';
+
+function act(action: string, data: Record<string, string | number | undefined> = {}): string {
+  const attrs = Object.entries(data)
+    .filter(([, v]) => v !== undefined && v !== '')
+    .map(([k, v]) => ` data-${k}="${esc(v)}"`)
+    .join('');
+  return `data-act="${action}"${attrs}`;
+}
+
+/* ---------- pieces ---------- */
+
+function ring(done: number, planned: number, size = 'lg'): string {
+  const frac = planned ? done / planned : 0;
+  const c = 2 * Math.PI * 42;
+  return `<div class="ring ring-${size}" role="img" aria-label="${done} of ${planned} stages done">
+    <svg viewBox="0 0 100 100"><circle class="ring-bg" cx="50" cy="50" r="42"/><circle class="ring-fg" cx="50" cy="50" r="42" stroke-dasharray="${(frac * c).toFixed(1)} ${c.toFixed(1)}" transform="rotate(-90 50 50)"/></svg>
+    <div class="ring-label"><b>${Math.round(frac * 100)}%</b><span>${done} of ${planned}</span></div></div>`;
+}
+
+function headline(it: IntentView): { word: string; cls: string; sub: string } {
+  const cur = stageOf(it, it.currentStage);
+  if (it.status === 'creating') return { word: 'Being set up', cls: 'pending', sub: 'The workflow is being created.' };
+  if (it.status === 'complete') return { word: 'Workflow complete', cls: 'done', sub: `${it.done} stages finished.` };
+  if (it.status === 'archived') return { word: 'Archived', cls: 'pending', sub: 'This intent is no longer active.' };
+  if (it.status === 'parked') return { word: 'Parked', cls: 'awaiting', sub: 'Paused on purpose. Resume it from the AI chat with /aidlc.' };
+  if (!cur) return { word: 'Running', cls: 'active', sub: it.nextAction ?? '' };
+  switch (cur.status) {
+    case 'awaiting':
+      return { word: 'Waiting for your approval', cls: 'awaiting', sub: `The AI has finished ${cur.name} and stopped. Read the output, then approve it or ask for changes in the AI chat.` };
+    case 'revising':
+      return { word: 'Being reworked', cls: 'revising', sub: `${cur.agent ?? 'The AI'} is changing ${cur.name} after feedback.` };
+    case 'done':
+      return { word: 'Approved, moving on', cls: 'done', sub: it.nextStage ? `Next: ${stageOf(it, it.nextStage)?.name ?? it.nextStage}.` : '' };
+    default:
+      return { word: 'AI is working', cls: 'active', sub: `${cur.agent ?? 'An agent'} is working on ${cur.name}.` };
+  }
+}
+
+function attentionCard(a: AttentionItem): string {
+  const ic = a.kind === 'approval' ? 'awaiting' : a.kind === 'questions' ? 'question' : a.kind === 'parked' ? 'pause' : a.kind === 'revising' ? 'revising' : 'awaiting';
+  const data = a.path ? act('open', { path: a.path, line: a.line }) : act('stage', { stage: a.stage });
+  return `<button class="need need-${a.kind}" ${data}>
+    ${icon(ic)}
+    <span class="need-body"><b>${esc(a.title)}</b>${a.detail ? `<span>${esc(a.detail)}</span>` : ''}${a.points?.length ? `<ul class="points">${a.points.map((p) => `<li>${esc(p)}</li>`).join('')}</ul>` : ''}</span>
+    ${a.since ? `<span class="need-since" title="${esc(new Date(a.since).toLocaleString())}">${esc(dur(Math.max(0, now() - a.since)))}</span>` : ''}
+  </button>`;
+}
+
+function needs(it: IntentView): string {
+  if (!it.attention.length) {
+    return `<div class="calm">${icon('done', 'st-done')}<span><b>Nothing needs you right now</b>${it.status === 'running' ? '<span>The AI will stop and ask when it does.</span>' : ''}</span></div>`;
+  }
+  return it.attention.map(attentionCard).join('');
+}
+
+function phaseRibbon(it: IntentView): string {
+  return `<div class="ribbon">${it.phases
+    .filter((p) => p.planned > 0)
+    .map((p) => {
+      const stages = p.stages.map((s) => stageOf(it, s)!).filter((s) => s.status !== 'excluded');
+      const state = p.done === p.planned ? 'done' : stages.some((s) => ['active', 'awaiting', 'revising'].includes(s.status)) ? 'live' : p.done ? 'part' : 'todo';
+      return `<div class="rib rib-${state}"><div class="rib-head"><b>${esc(p.name)}</b><span>${p.done}/${p.planned}</span></div>
+        <div class="pips">${stages.map((s) => `<button class="pip st-${s.status}" title="${esc(`${s.name}: ${STATUS_WORD[s.status]}`)}" ${act('stage', { stage: s.slug })}></button>`).join('')}</div></div>`;
+    })
+    .join('')}</div>`;
+}
+
+function chip(text?: string, cls = ''): string {
+  return text ? `<span class="chip ${cls}">${esc(text)}</span>` : '';
+}
+
+function banner(s: Snapshot): string {
+  const out: string[] = [];
+  if (s.demo) out.push(`<div class="banner">You are looking at demo data, not your project. <button class="link" ${act('command', { id: 'aidlcLens.exitDemo' })}>Exit demo</button></div>`);
+  if (s.browsing && s.intent) {
+    const activeOne = s.intents.find((i) => i.active);
+    out.push(`<div class="banner">Viewing <b>${esc(s.intent.label)}</b>. The framework's active intent is ${esc(activeOne?.label ?? 'another one')}. <button class="link" ${act('view', { intent: activeOne?.dirName })}>Go to it</button></div>`);
+  }
+  return out.join('');
+}
+
+function empty(s: Snapshot): string {
+  const demo = `<button class="btn" ${act('command', { id: 'aidlcLens.showDemo' })}>See it with demo data</button>`;
+  if (s.needsPick) {
+    return `<div class="empty"><h2>Which intent?</h2><p>This workspace has several intents and none is marked active.</p>
+      <div class="pick">${s.intents.map((i) => `<button class="need" ${act('view', { intent: i.dirName })}><span class="need-body"><b>${esc(i.label)}</b><span>${esc(i.scope ?? '')} · ${i.done}/${i.planned} stages · ${esc(i.status)}</span></span></button>`).join('')}</div></div>`;
+  }
+  if (s.state === 'setup') {
+    return `<div class="empty"><h2>AI-DLC is set up. No workflow yet.</h2><p>Start one in your AI chat:</p><pre>/aidlc &lt;what you want to build&gt;</pre><p>This page fills in by itself as the workflow runs.</p>${demo}</div>`;
+  }
+  return `<div class="empty"><h2>No AI-DLC project here</h2><p>Open a folder that has an <code>aidlc/</code> directory, or set AI-DLC up in this one:</p><pre>aidlc config --harness claude</pre>${demo}</div>`;
+}
+
+/* ---------- sidebar ---------- */
+
+function sidebar(s: Snapshot): string {
+  const it = s.intent;
+  if (!it) return banner(s) + empty(s);
+  const h = headline(it);
+  const cur = stageOf(it, it.currentStage);
+  return `${banner(s)}
+  <section class="side">
+    <button class="side-top st-${h.cls}" ${act('stage', { stage: cur?.slug })}>
+      ${ring(it.done, it.planned, 'sm')}
+      <span class="side-title"><span class="eyebrow">${esc(h.word)}</span><b>${esc(cur?.name ?? it.label)}</b><span class="muted">${esc(it.label)}${it.scope ? ` · ${esc(titleFromSlug(it.scope))}` : ''}</span></span>
+    </button>
+    <h3>Needs you</h3>
+    ${needs(it)}
+    ${cur?.plain ? `<p class="side-plain"><b>${esc(cur.name)}:</b> ${esc(cur.plain)}${cur.agent && it.status === 'running' ? ` Led by ${esc(cur.agent)}.` : ''}</p>` : ''}
+    ${phaseRibbon(it)}
+    <div class="side-actions">
+      <button class="btn primary" ${act('command', { id: 'aidlcLens.openDashboard' })}>Open dashboard</button>
+      <button class="btn" ${act('command', { id: 'aidlcLens.presenter' })}>${icon('screen')} Present</button>
+    </div>
+  </section>`;
+}
+
+/* ---------- dashboard tabs ---------- */
+
+function overview(it: IntentView): string {
+  const h = headline(it);
+  const cur = stageOf(it, it.currentStage);
+  const upNext = it.stages.filter((s) => s.status === 'pending').slice(0, 3);
+  const recent = [...it.feed].reverse().slice(0, 5);
+  const total = it.totals.workMs + it.totals.waitMs;
+  const tile = (value: string, label: string, hint = '') => `<div class="tile" title="${esc(hint)}"><b>${esc(value)}</b><span>${esc(label)}</span></div>`;
+  return `<div class="grid2">
+    <section class="card hero st-${h.cls}">
+      <div class="hero-main">
+        <span class="eyebrow">${statusIcon(h.cls as StageStatus)} ${esc(h.word)}</span>
+        <h1>${esc(cur?.name ?? it.label)}</h1>
+        ${cur?.plain ? `<p class="lead">${esc(cur.plain)}</p>` : ''}
+        <p class="muted">${esc(h.sub)}</p>
+        <div class="hero-meta">
+          ${cur?.number ? chip(`Stage ${cur.number}`) : ''}${cur?.agent ? chip(cur.agent) : ''}${it.activeUnit ? chip(`Unit ${it.activeUnit}`) : ''}
+          ${cur?.startedAt ? chip(`Started ${ago(cur.startedAt)}`) : ''}${cur?.revisions ? chip(`Sent back ${cur.revisions}×`, 'warn') : ''}
+        </div>
+        ${cur ? `<button class="btn" ${act('stage', { stage: cur.slug })}>Stage details</button>` : ''}
+      </div>
+      ${ring(it.done, it.planned)}
+    </section>
+    <section class="card"><h3>Needs you</h3><div class="needs">${needs(it)}</div></section>
+  </div>
+  ${phaseRibbon(it)}
+  <div class="tiles">
+    ${tile(dur(it.totals.workMs), 'AI working', 'Elapsed time in stages before each approval stop')}
+    ${tile(dur(it.totals.waitMs), 'Waiting on people', 'Elapsed time between the AI stopping and someone approving or sending back')}
+    ${tile(total ? `${Math.round((it.totals.waitMs / total) * 100)}%` : '–', 'of time spent waiting')}
+    ${tile(String(it.totals.revisions), it.totals.revisions === 1 ? 'time sent back' : 'times sent back')}
+    ${tile(String(it.totals.decisions), 'decisions recorded')}
+    ${tile(String(it.totals.outputs), 'outputs written')}
+  </div>
+  <div class="grid2 even">
+    <section class="card"><h3>Latest</h3>${recent.length ? `<div class="feed compact">${recent.map(feedRow).join('')}</div>` : '<p class="muted">Nothing recorded yet.</p>'}</section>
+    <section class="card"><h3>Up next</h3>${
+      upNext.length
+        ? upNext.map((s) => `<button class="row" ${act('stage', { stage: s.slug })}>${statusIcon(s.status)}<span class="row-body"><b>${esc(s.name)}</b><span>${esc(s.plain ?? '')}</span></span></button>`).join('')
+        : '<p class="muted">No more stages planned.</p>'
+    }</section>
+  </div>`;
+}
+
+function stageCard(it: IntentView, s: StageView): string {
+  const live = s.slug === it.currentStage && (it.status === 'running' || it.status === 'parked');
+  const files = s.artifacts.filter(readable).length;
+  const meta = [
+    s.agent,
+    s.status === 'awaiting' && s.waitingSince ? `waiting ${dur(Math.max(0, now() - s.waitingSince))}` : s.workMs + s.waitMs > 0 ? dur(s.workMs + s.waitMs) : '',
+  ].filter(Boolean);
+  return `<button class="stage st-${s.status}${live ? ' live' : ''}${ui.stage === s.slug ? ' sel' : ''}" ${act('stage', { stage: s.slug })}>
+    ${statusIcon(s.status)}
+    <span class="stage-body"><b>${esc(s.name)}</b><span>${esc(meta.join(' · ') || STATUS_WORD[s.status])}</span></span>
+    <span class="stage-badges">${s.openQuestions ? `<i class="badge q" title="Unanswered questions">${s.openQuestions}?</i>` : ''}${s.revisions ? `<i class="badge r" title="Times sent back">↺${s.revisions}</i>` : ''}${files ? `<i class="badge" title="Outputs">${files}</i>` : ''}</span>
+  </button>`;
+}
+
+function journey(it: IntentView): string {
+  const hidden = it.stages.filter((s) => s.status === 'excluded').length;
+  const cols = it.phases
+    .filter((p) => ui.showExcluded || p.planned > 0)
+    .map((p) => {
+      const stages = p.stages.map((s) => stageOf(it, s)!).filter((s) => ui.showExcluded || s.status !== 'excluded');
+      return `<div class="lane"><div class="lane-head"><b>${esc(p.name)}</b><span>${p.done}/${p.planned}</span></div>
+        <div class="meter"><i data-p="${p.planned ? p.done / p.planned : 0}"></i></div>
+        ${stages.map((s) => stageCard(it, s)).join('')}</div>`;
+    })
+    .join('');
+  const units = it.units.length
+    ? `<section class="card"><h3>Units</h3><table class="units"><tr><th>Unit</th><th>Owner</th>${it.units[0].cells.map((c) => `<th>${esc(stageOf(it, c.stage)?.name ?? c.stage)}</th>`).join('')}</tr>
+        ${it.units.map((u) => `<tr><td><b>${esc(u.unit)}</b></td><td>${esc(u.owner ?? '')}</td>${u.cells.map((c) => `<td title="${esc(STATUS_WORD[c.status])}">${statusIcon(c.status)}</td>`).join('')}</tr>`).join('')}</table></section>`
+    : '';
+  return `<div class="toolbar"><div class="legend">${(['done', 'active', 'awaiting', 'revising', 'pending', 'skipped'] as StageStatus[]).map((s) => `<span>${statusIcon(s)} ${STATUS_WORD[s]}</span>`).join('')}</div>
+    ${hidden ? `<label class="toggle"><input type="checkbox" data-toggle="showExcluded" ${ui.showExcluded ? 'checked' : ''}> Show ${hidden} stages not in this plan</label>` : ''}</div>
+    <div class="lanes">${cols}</div>${units}`;
+}
+
+function timeline(it: IntentView): string {
+  const rows = it.stages.filter((s) => s.segments.length && s.workMs + s.waitMs > 0);
+  if (!rows.length) return `<div class="empty"><h2>No timings yet</h2><p>Timings come from the audit trail, which fills in as stages run.</p></div>`;
+  const max = Math.max(...rows.map((s) => s.workMs + s.waitMs));
+  const total = it.totals.workMs + it.totals.waitMs;
+  return `<section class="card">
+      <div class="split"><i class="seg-work" data-p="${total ? it.totals.workMs / total : 0}"></i><i class="seg-wait" data-p="${total ? it.totals.waitMs / total : 0}"></i></div>
+      <div class="split-key"><span><i class="dot seg-work"></i> AI working <b>${dur(it.totals.workMs)}</b></span><span><i class="dot seg-wait"></i> Waiting on people <b>${dur(it.totals.waitMs)}</b></span></div>
+    </section>
+    <section class="card tl">${rows
+      .map((s) => {
+        const bars = s.segments
+          .filter((g) => g.to > g.from)
+          .map((g) => `<i class="seg-${g.kind}${g.open ? ' open' : ''}" data-p="${(g.to - g.from) / max}" title="${esc(`${g.kind === 'work' ? 'AI working' : 'Waiting on people'}: ${dur(g.to - g.from)} (${clock(g.from)} to ${g.open ? 'now' : clock(g.to)})`)}"></i>`)
+          .join('');
+        return `<button class="tl-row" ${act('stage', { stage: s.slug })}>
+          <span class="tl-name">${statusIcon(s.status)}<b>${esc(s.name)}</b></span>
+          <span class="tl-bar">${bars}</span>
+          <span class="tl-num">${dur(s.workMs)}${s.waitMs ? ` <em>+ ${dur(s.waitMs)}</em>` : ''}</span>
+        </button>`;
+      })
+      .join('')}</section>
+    <p class="muted small">Times are elapsed, taken from the audit trail. They include any time the session sat idle.</p>`;
+}
+
+const FEED_ICON: Record<string, string> = { approved: 'done', rejected: 'revising', question: 'question', decision: 'star', skipped: 'skipped', review: 'file', parked: 'pause', workflow: 'pending', stage: 'active', unit: 'pending' };
+
+function feedRow(x: FeedItem): string {
+  return `<div class="feed-row fk-${x.kind}">
+    <span class="feed-time">${esc(clock(x.at))}</span>
+    ${icon(FEED_ICON[x.kind] ?? 'pending', x.kind === 'stage' ? 'still' : '')}
+    <div class="feed-body"><b>${esc(x.title)}</b>${x.who ? ` <span class="who">${esc(x.who)}</span>` : ''}
+      ${x.detail ? `<p>${esc(x.detail)}</p>` : ''}</div>
+  </div>`;
+}
+
+function decisions(it: IntentView): string {
+  const filters: [string, string, (x: FeedItem) => boolean][] = [
+    ['all', 'Decisions', (x) => ['question', 'decision', 'approved', 'rejected'].includes(x.kind)],
+    ['question', 'Answers', (x) => x.kind === 'question'],
+    ['decision', 'Choices', (x) => x.kind === 'decision'],
+    ['approved', 'Approvals', (x) => x.kind === 'approved'],
+    ['rejected', 'Sent back', (x) => x.kind === 'rejected'],
+    ['everything', 'Everything', () => true],
+  ];
+  const active = filters.find((f) => f[0] === ui.filter) ?? filters[0];
+  const items = it.feed.filter(active[2]).reverse();
+  let lastDay = '';
+  const body = items
+    .map((x) => {
+      const d = day(x.at);
+      const head = d !== lastDay ? `<h4 class="day">${esc(d)}</h4>` : '';
+      lastDay = d;
+      return head + feedRow(x);
+    })
+    .join('');
+  return `<div class="toolbar"><div class="chips">${filters.map(([id, label, fn]) => `<button class="chipbtn${active[0] === id ? ' on' : ''}" ${act('filter', { filter: id })}>${esc(label)} <i>${it.feed.filter(fn).length}</i></button>`).join('')}</div>
+    <button class="btn" ${act('command', { id: 'aidlcLens.copyDecisions' })}>Copy as Markdown</button></div>
+    <section class="card">${body ? `<div class="feed">${body}</div>` : '<p class="muted">Nothing here yet. Answers, choices and approvals appear as the workflow records them.</p>'}</section>`;
+}
+
+const KIND_LABEL: Record<string, string> = { key: 'Read this first', output: 'Output', questions: 'Questions', review: 'AI review', notes: 'Stage notes', check: 'Phase check', other: 'Other' };
+
+function fileRow(a: Artifact, showStage = false, it?: IntentView): string {
+  const q = a.questions ? ` · ${a.questions.open ? `${a.questions.open} unanswered` : `${a.questions.total} answered`}` : '';
+  return `<button class="row file k-${a.kind}" ${act('open', { path: a.path, line: a.questions?.firstOpenLine })} title="${esc(a.rel)}">
+    ${icon(a.kind === 'key' ? 'star' : a.kind === 'questions' ? 'question' : 'file')}
+    <span class="row-body"><b>${esc(a.name)}</b><span>${esc([showStage && it ? stageOf(it, a.stage)?.name : '', a.unit ? `Unit ${a.unit}` : '', KIND_LABEL[a.kind], `changed ${ago(a.mtime)}`].filter(Boolean).join(' · '))}${esc(q)}</span></span>
+    ${icon('open', 'dim')}
+  </button>`;
+}
+
+function outputs(it: IntentView): string {
+  const q = ui.query.trim().toLowerCase();
+  const groups = it.stages
+    .map((s) => ({ s, files: s.artifacts.filter((a) => (ui.showSupporting || readable(a) || (a.questions?.open ?? 0) > 0) && (!q || a.name.toLowerCase().includes(q) || s.name.toLowerCase().includes(q) || (a.unit ?? '').toLowerCase().includes(q))) }))
+    .filter((g) => g.files.length)
+    .reverse();
+  const supporting = it.stages.reduce((n, s) => n + s.artifacts.filter((a) => !readable(a)).length, 0);
+  const loose = ui.showSupporting ? it.looseArtifacts.filter((a) => !q || a.name.toLowerCase().includes(q)) : [];
+  return `<div class="toolbar"><input class="search" type="search" placeholder="Filter outputs" value="${esc(ui.query)}" data-input="query" aria-label="Filter outputs">
+    <label class="toggle"><input type="checkbox" data-toggle="showSupporting" ${ui.showSupporting ? 'checked' : ''}> Show ${supporting} supporting files</label></div>
+    ${groups.map((g) => `<section class="card"><h3>${statusIcon(g.s.status)} ${esc(g.s.name)} <span class="muted">${esc(g.s.phase)}</span></h3>${g.files.map((a) => fileRow(a)).join('')}</section>`).join('')}
+    ${loose.length ? `<section class="card"><h3>Phase checks</h3>${loose.map((a) => fileRow(a)).join('')}</section>` : ''}
+    ${groups.length || loose.length ? '' : `<div class="empty"><h2>${q ? 'No outputs match' : 'No outputs yet'}</h2><p>Documents appear here as each stage writes them.</p></div>`}`;
+}
+
+/* ---------- guide ---------- */
+
+function guide(it: IntentView): string {
+  const terms: [string, string][] = [
+    ['Intent', 'One piece of work you asked for, such as a feature or a fix. Each intent has its own plan, outputs and history.'],
+    ['Plan', 'The set of stages chosen for this intent. A small fix runs a few stages; a new product runs most of them.'],
+    ['Stage', 'One step of the plan. An AI agent does the work and writes documents.'],
+    ['Approval', 'At the end of most stages the AI stops. Someone reads the output, then approves it or sends it back with feedback.'],
+    ['Agent', 'The AI playing a role for a stage, such as Product, Architect or Developer.'],
+    ['Unit', 'A part of the system that can be designed and built on its own. Construction stages run once for each unit.'],
+    ['Audit trail', 'The record of everything that happened: questions, answers, approvals and timings. Lens reads its history from here.'],
+  ];
+  return `<div class="grid2 even">
+    <section class="card prose"><h3>How AI-DLC works</h3>
+      <p>The AI drafts, asks questions and proposes. People answer, challenge and decide.</p>
+      <ol><li>You describe what you want in the AI chat with <code>/aidlc</code>.</li><li>The AI proposes a plan: the stages it will run.</li><li>For each stage it does the work, asking questions when it is unsure.</li><li>It stops and waits for your approval before moving on.</li></ol>
+      <p class="muted">This page only watches. You answer and approve in the AI chat.</p></section>
+    <section class="card"><h3>What the symbols mean</h3>
+      ${(['done', 'active', 'awaiting', 'revising', 'pending', 'skipped'] as StageStatus[]).map((s) => `<div class="row static">${statusIcon(s)}<span class="row-body"><b>${STATUS_WORD[s]}</b><span>${esc({ done: 'Approved and finished.', active: 'The AI is working on it now.', awaiting: 'The AI has stopped. It needs a person to approve or send back.', revising: 'It was sent back, and the AI is changing it.', pending: 'In the plan, not reached yet.', skipped: 'In the plan, but passed over.' }[s as 'done'])}</span></span></div>`).join('')}</section>
+  </div>
+  <section class="card"><h3>Words you will hear</h3><dl class="terms">${terms.map(([t, d]) => `<div><dt>${esc(t)}</dt><dd>${esc(d)}</dd></div>`).join('')}</dl></section>
+  ${it.phases
+    .filter((p) => p.planned > 0)
+    .map((p) => `<section class="card"><h3>${esc(p.name)} <span class="muted">${esc(PHASES.find((x) => x.id === p.id)?.plain ?? '')}</span></h3>
+      ${p.stages.map((s) => stageOf(it, s)!).filter((s) => s.status !== 'excluded').map((s) => `<button class="row" ${act('stage', { stage: s.slug })}>${statusIcon(s.status)}<span class="row-body"><b>${esc(s.name)}</b><span>${esc(s.plain ?? '')}</span></span><span class="muted">${esc(s.agent ?? '')}</span></button>`).join('')}</section>`)
+    .join('')}`;
+}
+
+function qa(s: StageView): string {
+  const items = s.artifacts.filter((a) => a.questions).flatMap((a) => a.questions!.items.filter((i) => i.q).map((i) => ({ ...i, path: a.path, unit: a.unit })));
+  if (!items.length) return '';
+  items.sort((x, y) => Number(!!x.a) - Number(!!y.a));
+  return `<h4>Questions the AI asked</h4>${items
+    .map((i) => `<button class="qa${i.a ? '' : ' open'}" ${act('open', { path: i.path, line: i.line })}><b>${esc(i.q)}</b><span>${i.a ? esc(i.a) : 'Not answered yet'}</span></button>`)
+    .join('')}`;
+}
+
+/* ---------- stage drawer ---------- */
+
+function drawer(it: IntentView): string {
+  const s = stageOf(it, ui.stage);
+  if (!s) return '';
+  const name = (slug: string) => stageOf(it, slug)?.name ?? slug;
+  const feeds = it.stages.filter((o) => o.requires.includes(s.slug) && o.status !== 'excluded');
+  const needsList = s.requires.filter((r) => stageOf(it, r) && stageOf(it, r)!.status !== 'excluded');
+  const have = new Set(s.artifacts.map((a) => a.name.replace(/\.[^.]+$/, '')));
+  const toCome = ['pending', 'active', 'revising'].includes(s.status) ? s.produces.filter((p) => !have.has(p) && !/-questions$|-timestamp$/.test(p)) : [];
+  const group = (label: string, list: Artifact[]) => (list.length ? `<h4>${esc(label)}</h4>${list.map((a) => fileRow(a)).join('')}` : '');
+  const history = it.feed.filter((x) => x.stage === s.slug && x.kind !== 'stage');
+  const link = (slug: string) => `<button class="link" ${act('stage', { stage: slug })}>${esc(name(slug))}</button>`;
+  const fact = (k: string, v?: string) => (v ? `<div><dt>${esc(k)}</dt><dd>${v}</dd></div>` : '');
+  return `<aside class="drawer" role="dialog" aria-label="${esc(s.name)}">
+    <header><span class="eyebrow">${esc(s.phase)}${s.number ? ` · stage ${esc(s.number)}` : ''}${s.plugin ? ` · plugin ${esc(s.plugin)}` : ''}</span>
+      <button class="x" ${act('close')} aria-label="Close">${icon('close')}</button>
+      <h2>${esc(s.name)}</h2>
+      <span class="state st-${s.status}">${statusIcon(s.status)} ${esc(STATUS_WORD[s.status])}${s.status === 'awaiting' && s.waitingSince ? ` for ${dur(Math.max(0, now() - s.waitingSince))}` : ''}</span>
+    </header>
+    ${s.plain ? `<p class="lead">${esc(s.plain)}</p>` : ''}
+    ${s.skipReason ? `<p class="note">Not in this plan: ${esc(s.skipReason)}</p>` : ''}
+    ${s.lastFeedback ? `<p class="note warn"><b>Last feedback</b><br>${esc(s.lastFeedback)}</p>` : ''}
+    <dl class="facts">
+      ${fact('Led by', esc(s.agent ?? ''))}
+      ${fact('Helped by', esc(s.support.map((a) => agentLabel(a)).join(', ')))}
+      ${fact('Checked by', s.reviewer ? `${esc(agentLabel(s.reviewer))}${s.review ? ` · ${s.review.verdict === 'READY' ? 'ready' : 'not ready'} (round ${esc(s.review.iteration)})` : ''}` : '')}
+      ${fact('Started', s.startedAt ? `${esc(new Date(s.startedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }))}` : '')}
+      ${fact('AI working', s.workMs ? dur(s.workMs) : '')}
+      ${fact('Waiting on people', s.waitMs ? dur(s.waitMs) : '')}
+      ${fact('Sent back', s.revisions ? `${s.revisions}×` : '')}
+      ${fact('Builds on', needsList.map(link).join(', '))}
+      ${fact('Feeds into', feeds.map((o) => link(o.slug)).join(', '))}
+      ${fact('Runs', s.perUnit ? 'once for each unit of work' : '')}
+    </dl>
+    ${group('Read these', s.artifacts.filter(readable))}
+    ${toCome.length ? `<h4>Still to come</h4><p class="muted">${toCome.map((p) => esc(p)).join(', ')}</p>` : ''}
+    ${qa(s)}
+    ${group('Question files', s.artifacts.filter((a) => a.kind === 'questions'))}
+    ${group('AI reviews', s.artifacts.filter((a) => a.kind === 'review'))}
+    ${group('Notes and other files', s.artifacts.filter((a) => a.kind === 'notes' || a.kind === 'other'))}
+    ${history.length ? `<h4>What happened</h4><div class="feed compact">${history.map(feedRow).join('')}</div>` : ''}
+    ${!s.artifacts.length && !history.length && !toCome.length ? '<p class="muted">Nothing written for this stage yet.</p>' : ''}
+  </aside>`;
+}
+
+/* ---------- shell ---------- */
+
+function dashboard(s: Snapshot): string {
+  const it = s.intent;
+  if (!it) return banner(s) + empty(s);
+  const tabs: [Tab, string, number?][] = [
+    ['overview', 'Now', it.attention.length || undefined],
+    ['journey', 'Journey'],
+    ['timeline', 'Timeline'],
+    ['decisions', 'Decisions', it.totals.decisions || undefined],
+    ['outputs', 'Outputs', it.totals.outputs || undefined],
+    ['guide', 'Guide'],
+  ];
+  const body = ({ overview, journey, timeline, decisions, outputs, guide }[ui.tab] ?? overview)(it);
+  return `${banner(s)}
+  <header class="top">
+    <div class="top-title">
+      <span class="eyebrow">${esc(s.rootName)}${s.spaces.length > 1 ? ` · space ${esc(s.space)}` : ''}</span>
+      <h1>${esc(it.label)}</h1>
+      ${it.request ? `<p class="request">${esc(it.request)}</p>` : ''}
+      <div class="chips">${chip(it.scope && `${it.plan ?? titleFromSlug(it.scope)} plan`)}${chip(it.projectType)}${chip(it.depth && `${it.depth} depth`)}${chip(it.startedAt ? `Started ${ago(it.startedAt)}` : '')}${chip(`${it.done} of ${it.planned} stages`)}</div>
+    </div>
+    <div class="top-actions">
+      ${s.intents.length > 1 ? `<select data-select="intent" aria-label="Intent">${s.intents.map((i) => `<option value="${esc(i.dirName)}" ${i.dirName === it.dirName ? 'selected' : ''}>${esc(i.label)}${i.active ? ' (active)' : ''} · ${esc(i.status)}</option>`).join('')}</select>` : ''}
+      <button class="btn${ui.presenter ? ' primary' : ''}" ${act('presenter')} title="Bigger text for a shared screen">${icon('screen')} ${ui.presenter ? 'Exit presenter' : 'Presenter'}</button>
+    </div>
+  </header>
+  <nav class="tabs" role="tablist">${tabs.map(([id, label, n]) => `<button role="tab" aria-selected="${ui.tab === id}" class="tab${ui.tab === id ? ' on' : ''}" ${act('tab', { tab: id })}>${esc(label)}${n ? `<i${id === 'overview' ? ' class="hot"' : ''}>${n}</i>` : ''}</button>`).join('')}</nav>
+  <main class="tabbody tab-${ui.tab}">${body}</main>
+  ${ui.stage ? `<div class="scrim" ${act('close')}></div>${drawer(it)}` : ''}`;
+}
+
+function render(keepFocus = false) {
+  if (!snap) return;
+  document.documentElement.classList.toggle('presenter', mode === 'dashboard' && ui.presenter);
+  const scroll = document.scrollingElement?.scrollTop ?? 0;
+  const drawerScroll = root.querySelector('.drawer')?.scrollTop ?? 0;
+  const focused = keepFocus ? (document.activeElement as HTMLInputElement | null) : null;
+  const caret = focused?.selectionStart ?? null;
+  root.innerHTML = mode === 'sidebar' ? sidebar(snap) : dashboard(snap);
+  // Sizes are applied through the DOM so the page needs no inline styles.
+  root.querySelectorAll<HTMLElement>('[data-p]').forEach((el) => el.style.setProperty('--p', el.dataset.p ?? '0'));
+  if (document.scrollingElement) document.scrollingElement.scrollTop = scroll;
+  const d = root.querySelector('.drawer');
+  if (d) d.scrollTop = drawerScroll;
+  if (focused?.dataset.input) {
+    const again = root.querySelector<HTMLInputElement>(`[data-input="${focused.dataset.input}"]`);
+    again?.focus();
+    if (again && caret !== null) again.setSelectionRange(caret, caret);
+  }
+  vscode.setState(ui);
+}
+
+root.addEventListener('click', (e) => {
+  const el = (e.target as HTMLElement).closest<HTMLElement>('[data-act]');
+  if (!el) return;
+  const d = el.dataset;
+  switch (d.act) {
+    case 'tab':
+      ui.tab = d.tab as Tab;
+      ui.stage = undefined;
+      break;
+    case 'stage':
+      if (!d.stage) return;
+      if (mode === 'sidebar') return vscode.postMessage({ type: 'stage', stage: d.stage });
+      ui.stage = d.stage;
+      break;
+    case 'close':
+      ui.stage = undefined;
+      break;
+    case 'filter':
+      ui.filter = d.filter ?? 'all';
+      break;
+    case 'presenter':
+      ui.presenter = !ui.presenter;
+      break;
+    case 'open':
+      return vscode.postMessage({ type: 'open', path: d.path, line: d.line ? Number(d.line) : undefined });
+    case 'command':
+      return vscode.postMessage({ type: 'command', id: d.id });
+    case 'view':
+      return vscode.postMessage({ type: 'view', intent: d.intent });
+  }
+  render();
+});
+root.addEventListener('change', (e) => {
+  const el = e.target as HTMLInputElement | HTMLSelectElement;
+  if (el.dataset.toggle) {
+    (ui as unknown as Record<string, boolean>)[el.dataset.toggle] = (el as HTMLInputElement).checked;
+    render();
+  } else if (el.dataset.select === 'intent') {
+    vscode.postMessage({ type: 'view', intent: el.value });
+  }
+});
+root.addEventListener('input', (e) => {
+  const el = e.target as HTMLInputElement;
+  if (el.dataset.input === 'query') {
+    ui.query = el.value;
+    render(true);
+  }
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && ui.stage) {
+    ui.stage = undefined;
+    render();
+  }
+});
+
+window.addEventListener('message', (e: MessageEvent) => {
+  const m = e.data as { type: string; snap?: Snapshot; mode?: typeof mode; presenter?: boolean; stage?: string; tab?: Tab };
+  if (m.type === 'snapshot' && m.snap) {
+    const changedIntent = snap?.intent?.dirName !== m.snap.intent?.dirName;
+    snap = m.snap;
+    if (m.mode) mode = m.mode;
+    if (changedIntent && snap.intent && !stageOf(snap.intent, ui.stage)) ui.stage = undefined;
+    render();
+  } else if (m.type === 'show') {
+    if (m.presenter !== undefined) ui.presenter = m.presenter;
+    if (m.tab) ui.tab = m.tab;
+    if (m.stage) {
+      ui.stage = m.stage;
+      if (ui.tab === 'overview') ui.tab = 'journey';
+    }
+    render();
+  }
+});
+
+// Keep "12m ago" and live timers moving between file changes.
+setInterval(() => {
+  if (snap && !snap.demo && !(document.activeElement instanceof HTMLInputElement)) render();
+}, 30_000);
+
+vscode.postMessage({ type: 'ready' });

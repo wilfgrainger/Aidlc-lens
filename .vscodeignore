@@ -1,0 +1,9 @@
+**
+!dist/**
+!media/icon.png
+!media/activity.svg
+!package.json
+!README.md
+!CHANGELOG.md
+!LICENSE
+!media/walkthrough/**

@@ -1,0 +1,298 @@
+{
+  "name": "aidlc-lens",
+  "displayName": "AI-DLC Lens",
+  "description": "A live, strictly read-only window onto AI-DLC workflows: what's happening now, what needs you, every output and every decision.",
+  "version": "0.1.0",
+  "publisher": "aidlc-lens",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Visualization",
+    "Other"
+  ],
+  "keywords": [
+    "aidlc",
+    "ai-dlc",
+    "workflow",
+    "claude code",
+    "kiro",
+    "sdlc"
+  ],
+  "icon": "media/icon.png",
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "aidlcLens",
+          "title": "AI-DLC Lens",
+          "icon": "media/activity.svg"
+        }
+      ]
+    },
+    "views": {
+      "aidlcLens": [
+        {
+          "id": "aidlcLens.now",
+          "name": "Now",
+          "type": "webview",
+          "initialSize": 7
+        },
+        {
+          "id": "aidlcLens.stages",
+          "name": "Stages",
+          "initialSize": 5
+        },
+        {
+          "id": "aidlcLens.outputs",
+          "name": "Outputs",
+          "visibility": "collapsed"
+        },
+        {
+          "id": "aidlcLens.intents",
+          "name": "Intents",
+          "initialSize": 2
+        },
+        {
+          "id": "aidlcLens.health",
+          "name": "Setup",
+          "visibility": "collapsed"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "aidlcLens.stages",
+        "contents": "No AI-DLC workflow found in this workspace yet.\n\nStart one in your AI chat with `/aidlc <what you want to build>`. This view updates by itself.\n\n[See it with demo data](command:aidlcLens.showDemo)",
+        "when": "aidlcLens.state != ready"
+      }
+    ],
+    "commands": [
+      {
+        "command": "aidlcLens.openDashboard",
+        "title": "Open Dashboard",
+        "category": "AI-DLC Lens",
+        "icon": "$(dashboard)"
+      },
+      {
+        "command": "aidlcLens.presenter",
+        "title": "Open Dashboard in Presenter Mode",
+        "category": "AI-DLC Lens",
+        "icon": "$(broadcast)"
+      },
+      {
+        "command": "aidlcLens.refresh",
+        "title": "Refresh",
+        "category": "AI-DLC Lens",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "aidlcLens.showDemo",
+        "title": "Show Demo Data",
+        "category": "AI-DLC Lens"
+      },
+      {
+        "command": "aidlcLens.exitDemo",
+        "title": "Exit Demo Data",
+        "category": "AI-DLC Lens"
+      },
+      {
+        "command": "aidlcLens.pickIntent",
+        "title": "View Another Intent\u2026",
+        "category": "AI-DLC Lens",
+        "icon": "$(list-selection)"
+      },
+      {
+        "command": "aidlcLens.pickFolder",
+        "title": "Choose Workspace Folder\u2026",
+        "category": "AI-DLC Lens"
+      },
+      {
+        "command": "aidlcLens.openWaiting",
+        "title": "Open What's Waiting for Approval",
+        "category": "AI-DLC Lens"
+      },
+      {
+        "command": "aidlcLens.openState",
+        "title": "Open State File",
+        "category": "AI-DLC Lens"
+      },
+      {
+        "command": "aidlcLens.copyDecisions",
+        "title": "Copy Decision Log as Markdown",
+        "category": "AI-DLC Lens"
+      },
+      {
+        "command": "aidlcLens.doctor",
+        "title": "Run Health Check in Terminal",
+        "category": "AI-DLC Lens",
+        "icon": "$(pulse)"
+      },
+      {
+        "command": "aidlcLens.revealStage",
+        "title": "Reveal Stage Folder",
+        "category": "AI-DLC Lens"
+      },
+      {
+        "command": "aidlcLens.openSource",
+        "title": "Open as Text",
+        "category": "AI-DLC Lens"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "aidlcLens.openDashboard",
+          "when": "view == aidlcLens.now",
+          "group": "navigation@1"
+        },
+        {
+          "command": "aidlcLens.presenter",
+          "when": "view == aidlcLens.now",
+          "group": "navigation@2"
+        },
+        {
+          "command": "aidlcLens.refresh",
+          "when": "view == aidlcLens.now",
+          "group": "navigation@3"
+        },
+        {
+          "command": "aidlcLens.pickIntent",
+          "when": "view == aidlcLens.intents",
+          "group": "navigation"
+        },
+        {
+          "command": "aidlcLens.doctor",
+          "when": "view == aidlcLens.health",
+          "group": "navigation"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "aidlcLens.revealStage",
+          "when": "viewItem == stage"
+        },
+        {
+          "command": "aidlcLens.openSource",
+          "when": "viewItem == artifact"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "aidlcLens.revealStage",
+          "when": "false"
+        },
+        {
+          "command": "aidlcLens.openSource",
+          "when": "false"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "AI-DLC Lens",
+      "properties": {
+        "aidlcLens.notifyOnApproval": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show a notification when a stage starts waiting for your approval."
+        },
+        "aidlcLens.openMarkdownAs": {
+          "type": "string",
+          "enum": [
+            "preview",
+            "editor"
+          ],
+          "default": "preview",
+          "description": "How to open Markdown outputs."
+        },
+        "aidlcLens.showStatusBar": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show the current stage in the status bar."
+        }
+      }
+    },
+    "walkthroughs": [
+      {
+        "id": "aidlcLens.start",
+        "title": "Get started with AI-DLC Lens",
+        "description": "Watch an AI-DLC workflow as it runs. Lens only reads; it never changes your files.",
+        "steps": [
+          {
+            "id": "demo",
+            "title": "See it with demo data",
+            "description": "No workflow yet? Load a sample project to see every view.\n[Show demo data](command:aidlcLens.showDemo)",
+            "media": {
+              "markdown": "media/walkthrough/demo.md"
+            },
+            "completionEvents": [
+              "onCommand:aidlcLens.showDemo"
+            ]
+          },
+          {
+            "id": "run",
+            "title": "Start a workflow",
+            "description": "AI-DLC runs in your AI chat. Type ``/aidlc`` followed by what you want to build. Lens fills in by itself.\n[Open the dashboard](command:aidlcLens.openDashboard)",
+            "media": {
+              "markdown": "media/walkthrough/run.md"
+            },
+            "completionEvents": [
+              "onCommand:aidlcLens.openDashboard"
+            ]
+          },
+          {
+            "id": "present",
+            "title": "Share it with the room",
+            "description": "Presenter mode makes the text big enough for a shared screen.\n[Open in presenter mode](command:aidlcLens.presenter)",
+            "media": {
+              "markdown": "media/walkthrough/present.md"
+            },
+            "completionEvents": [
+              "onCommand:aidlcLens.presenter"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "scripts": {
+    "build": "node esbuild.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "package": "npm run build && vsce package --no-dependencies",
+    "test:e2e": "npm run build && esbuild scripts/fixture.ts --bundle --platform=node --format=esm --outfile=.tmp/fixture.mjs --log-level=warning && node test/e2e/run.mjs",
+    "demo": "bun scripts/make-demo.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "1.85.0",
+    "@vscode/test-electron": "^3.1.0",
+    "@vscode/vsce": "^3.2.0",
+    "esbuild": "^0.24.0",
+    "typescript": "^5.6.0",
+    "vitest": "^2.1.0"
+  },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true,
+      "description": "AI-DLC Lens only reads files."
+    },
+    "virtualWorkspaces": {
+      "supported": false,
+      "description": "AI-DLC Lens reads AI-DLC records from the local disk."
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wilfgrainger/Aidlc-lens.git"
+  },
+  "bugs": {
+    "url": "https://github.com/wilfgrainger/Aidlc-lens/issues"
+  },
+  "homepage": "https://github.com/wilfgrainger/Aidlc-lens#readme"
+}

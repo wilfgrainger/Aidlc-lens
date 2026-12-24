@@ -1,0 +1,194 @@
+/** Shared data shapes. Everything here is plain JSON so it can be posted to a webview. */
+
+export type StageStatus =
+  | 'pending' // planned, not started
+  | 'active' // the AI is working on it
+  | 'awaiting' // waiting for a person to approve
+  | 'revising' // sent back, being reworked
+  | 'done'
+  | 'skipped' // was in the plan, skipped or jumped over
+  | 'excluded'; // never part of this plan
+
+export type PhaseId = 'initialization' | 'ideation' | 'inception' | 'construction' | 'operation' | string;
+
+export interface StageDef {
+  slug: string;
+  number: string;
+  name: string;
+  phase: PhaseId;
+  lead: string;
+  support: string[];
+  reviewer?: string;
+  reviewArtifact?: string;
+  produces: string[];
+  optional: string[];
+  requires: string[];
+  perUnit: boolean;
+  conditional: boolean;
+  mode?: string;
+  plugin?: string;
+  /** One plain-English sentence for people new to AI-DLC. */
+  plain?: string;
+}
+
+export type ArtifactKind = 'key' | 'output' | 'questions' | 'review' | 'notes' | 'check' | 'other';
+
+export interface Artifact {
+  name: string;
+  /** Absolute path on disk. */
+  path: string;
+  /** Path relative to the workspace folder, for display. */
+  rel: string;
+  kind: ArtifactKind;
+  stage?: string;
+  unit?: string;
+  mtime: number;
+  size: number;
+  /** Questions files only. */
+  questions?: { total: number; open: number; firstOpenLine?: number; items: { q: string; a: string; line: number }[] };
+}
+
+export interface Segment {
+  kind: 'work' | 'wait';
+  from: number;
+  to: number;
+  open: boolean;
+}
+
+export interface StageView extends StageDef {
+  status: StageStatus;
+  skipReason?: string;
+  startedAt?: number;
+  completedAt?: number;
+  agent?: string;
+  segments: Segment[];
+  workMs: number;
+  waitMs: number;
+  revisions: number;
+  waitingSince?: number;
+  lastFeedback?: string;
+  review?: { reviewer: string; verdict: string; iteration: string; at: number };
+  artifacts: Artifact[];
+  openQuestions: number;
+}
+
+export interface PhaseView {
+  id: PhaseId;
+  name: string;
+  status: string;
+  stages: string[];
+  done: number;
+  planned: number;
+}
+
+export type AttentionKind = 'approval' | 'questions' | 'revising' | 'parked' | 'review';
+
+export interface AttentionItem {
+  kind: AttentionKind;
+  title: string;
+  detail?: string;
+  stage?: string;
+  unit?: string;
+  since?: number;
+  /** Short lines shown under the title, such as the questions themselves. */
+  points?: string[];
+  /** File to open, with an optional 1-based line. */
+  path?: string;
+  line?: number;
+}
+
+export type FeedKind =
+  | 'workflow'
+  | 'stage'
+  | 'question'
+  | 'decision'
+  | 'approved'
+  | 'rejected'
+  | 'skipped'
+  | 'review'
+  | 'parked'
+  | 'unit';
+
+export interface FeedItem {
+  at: number;
+  kind: FeedKind;
+  title: string;
+  detail?: string;
+  who?: string;
+  stage?: string;
+  unit?: string;
+}
+
+export interface UnitRow {
+  unit: string;
+  owner?: string;
+  cells: { stage: string; status: StageStatus }[];
+}
+
+export interface IntentSummary {
+  dirName: string;
+  label: string;
+  request?: string;
+  scope?: string;
+  status: 'running' | 'complete' | 'archived' | 'parked' | 'creating' | 'unknown';
+  active: boolean;
+  done: number;
+  planned: number;
+  currentStage?: string;
+  waiting: boolean;
+  updatedAt?: number;
+}
+
+export interface IntentView extends IntentSummary {
+  path: string;
+  statePath: string;
+  project?: string;
+  projectType?: string;
+  plan?: string;
+  depth?: string;
+  testStrategy?: string;
+  startedAt?: number;
+  lifecyclePhase?: string;
+  nextStage?: string;
+  nextAction?: string;
+  activeAgent?: string;
+  activeUnit?: string;
+  parked?: { at?: number; stage?: string; by?: string };
+  phases: PhaseView[];
+  stages: StageView[];
+  attention: AttentionItem[];
+  feed: FeedItem[];
+  units: UnitRow[];
+  totals: { workMs: number; waitMs: number; revisions: number; decisions: number; outputs: number };
+  /** Outputs not tied to a stage (phase checks and the like). */
+  looseArtifacts: Artifact[];
+  auditShards: number;
+  lastEventAt?: number;
+}
+
+export interface HealthRow {
+  label: string;
+  value: string;
+  level: 'ok' | 'warn' | 'info';
+  path?: string;
+}
+
+export interface Snapshot {
+  /** 'none': no aidlc/ here. 'setup': framework installed, no workflow yet. 'ready': something to show. */
+  state: 'none' | 'setup' | 'ready';
+  root: string;
+  rootName: string;
+  demo: boolean;
+  now: number;
+  harness?: { name: string; dir: string; version?: string; product?: string };
+  space: string;
+  spaces: string[];
+  intents: IntentSummary[];
+  intent?: IntentView;
+  /** True when the framework has several intents and none is marked active. */
+  needsPick: boolean;
+  /** True when the user is viewing an intent other than the framework's active one. */
+  browsing: boolean;
+  health: HealthRow[];
+  stageSource: 'project' | 'built-in';
+}
