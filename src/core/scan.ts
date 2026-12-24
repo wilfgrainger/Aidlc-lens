@@ -222,7 +222,8 @@ export async function loadSnapshot(root: string, opts: LoadOptions = {}): Promis
       events,
       files: [...(await walk(root, recordDir)), ...kb],
       auditShards: shards,
-      request: typeof described === 'string' && described.trim() ? described.trim() : entry?.request,
+      // The registry's own `request` field is a question id, not the request text.
+      request: typeof described === 'string' && described.trim() ? described.trim() : events.find((e) => e.event === 'WORKFLOW_STARTED')?.fields['Request'] || undefined,
       registryStatus: entry?.status,
       registryScope: entry?.scope,
       active: false,
@@ -236,7 +237,7 @@ export async function loadSnapshot(root: string, opts: LoadOptions = {}): Promis
   for (const v of views) v.active = v.dirName === activeName;
   views.sort((a, b) => Number(b.active) - Number(a.active) || (b.updatedAt ?? 0) - (a.updatedAt ?? 0) || b.dirName.localeCompare(a.dirName));
 
-  const chosen = views.find((v) => v.dirName === opts.viewIntent) ?? views.find((v) => v.active);
+  const chosen = views.find((v) => v.dirName === opts.viewIntent) ?? views.find((v) => v.active) ?? (views.length === 1 ? views[0] : undefined);
   const summaries: IntentSummary[] = views.map((v) => ({
     dirName: v.dirName,
     label: v.label,

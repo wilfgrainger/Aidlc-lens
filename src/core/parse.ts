@@ -74,8 +74,8 @@ export function parseState(text: string): ParsedState {
         unitHeader.forEach((head, i) => {
           if (i === 0) return;
           const value = cells[i] ?? '';
-          if (head === 'owner') row.owner = value || undefined;
-          else {
+          if (head === 'owner') row.owner = value && value !== '-' ? value : undefined;
+          else if (head !== 'gate' && head !== 'merged') {
             const mk = /\[([ xXSR?-])\]/.exec(value)?.[1] ?? (value.length === 1 ? value : undefined);
             if (mk !== undefined && MARKER[mk]) row.cells.push({ stage: head, status: MARKER[mk] });
           }
@@ -232,22 +232,35 @@ export function countQuestions(text: string): { total: number; open: number; fir
   let open = 0;
   let firstOpenLine: number | undefined;
   let heading = '';
+  let fenced = false;
+  let options = new Map<string, string>();
   const items: QuestionItem[] = [];
   text.replace(/\r\n/g, '\n').split('\n').forEach((line, i) => {
+    if (/^\s*(```|~~~)/.test(line)) fenced = !fenced;
+    if (fenced) return;
     const h = /^#{2,6}\s+(.+?)\s*$/.exec(line);
     if (h) {
       heading = h[1].replace(/^Q(?:uestion)?\s*\d+[.:)]?\s*/i, '').replace(/^\[[^\]]+\]\s*/, '');
+      options = new Map();
       return;
     }
-    const m = /\[Answer\]:(.*)$/.exec(line);
+    const opt = /^\s*([A-Z])[.)]\s+(.+?)\s*$/.exec(line);
+    if (opt) options.set(opt[1], opt[2]);
+    // The framework only treats a tag at the start of a line as an answer slot.
+    const m = /^\s*\[Answer\]:(.*)$/.exec(line);
     if (!m) return;
+    // The sign-off on the summary is asked in the chat and shown as that question, not as a file question.
+    if (/summary confirmation/i.test(heading)) return;
     total++;
-    const a = m[1].trim();
+    let a = m[1].trim();
     if (!a) {
       open++;
       firstOpenLine ??= i + 1;
+    } else if (/^[A-Z](\s*,\s*[A-Z])*$/.test(a)) {
+      // Answers are stored as option letters; show what was actually chosen.
+      a = a.split(/\s*,\s*/).map((k) => (options.has(k) ? `${k}. ${options.get(k)}` : k)).join('; ');
     }
-    if (items.length < 60) items.push({ q: clip(heading, 300), a: clip(a, 300), line: i + 1 });
+    if (items.length < 60) items.push({ q: clip(heading, 300), a: clip(a, 400), line: i + 1 });
     heading = '';
   });
   return { total, open, firstOpenLine, items };

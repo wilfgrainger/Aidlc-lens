@@ -62,7 +62,7 @@ Lens only reads the files AI-DLC keeps under `aidlc/`. It never creates, edits o
 
 - Timings and the decision log come from the audit trail (`aidlc/spaces/<space>/intents/<intent>/audit/`). Times are elapsed and include any time the session sat idle.
 - The stage list is read from the project's own `stage-graph.json`, so plugins and custom plans show correctly. If that file is missing, Lens falls back to a built-in list for AI-DLC 2.12.
-- Works with any AI-DLC harness that keeps the standard `aidlc/` records (Claude Code, Kiro, Codex, Cursor, Copilot, opencode). Tested against Claude Code layouts.
+- Works with any AI-DLC harness that keeps the standard `aidlc/` records (Claude Code, Kiro, Codex, Cursor, Copilot, opencode). Tested against a real AI-DLC 2.12 workflow in Claude Code; the other harnesses share the same record format but have not been tried.
 - The plain-English stage descriptions are Lens's own summaries, written for people new to AI-DLC.
 
 ## Settings

@@ -114,7 +114,8 @@ select, .search { font: inherit; color: var(--vscode-input-foreground, var(--fg)
 .need .ic { margin-top: 0.15rem; font-size: 1.15rem; }
 .need-approval { border-color: color-mix(in srgb, var(--wait) 60%, transparent); --glow: var(--wait); animation: pulse 2.2s ease-out infinite; }
 .need-approval .ic, .need-parked .ic, .need-review .ic { color: var(--wait); }
-.need-questions .ic { color: var(--run); }
+.need-questions .ic, .need-ask .ic { color: var(--run); }
+.need-ask { border-color: color-mix(in srgb, var(--run) 60%, transparent); --glow: var(--run); animation: pulse 2.2s ease-out infinite; }
 .need-revising .ic { color: var(--rev); }
 .need-body, .row-body, .calm > span:last-child { display: flex; flex-direction: column; min-width: 0; flex: 1; }
 .need-body span, .row-body span, .calm span span { color: var(--mute); font-size: 0.92rem; overflow-wrap: anywhere; }

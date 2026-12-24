@@ -105,12 +105,13 @@ function headline(it: IntentView): { word: string; cls: string; sub: string } {
     case 'done':
       return { word: 'Approved, moving on', cls: 'done', sub: it.nextStage ? `Next: ${stageOf(it, it.nextStage)?.name ?? it.nextStage}.` : '' };
     default:
+      if (it.attention.some((a) => a.kind === 'ask' && a.stage === cur.slug)) return { word: 'Waiting for your answer', cls: 'awaiting', sub: `The AI has asked a question in ${cur.name} and stopped. Answer it in the AI chat.` };
       return { word: 'AI is working', cls: 'active', sub: `${cur.agent ?? 'An agent'} is working on ${cur.name}.` };
   }
 }
 
 function attentionCard(a: AttentionItem): string {
-  const ic = a.kind === 'approval' ? 'awaiting' : a.kind === 'questions' ? 'question' : a.kind === 'parked' ? 'pause' : a.kind === 'revising' ? 'revising' : 'awaiting';
+  const ic = a.kind === 'approval' ? 'awaiting' : a.kind === 'questions' || a.kind === 'ask' ? 'question' : a.kind === 'parked' ? 'pause' : a.kind === 'revising' ? 'revising' : 'awaiting';
   const data = a.path ? act('open', { path: a.path, line: a.line }) : act('stage', { stage: a.stage });
   return `<button class="need need-${a.kind}" ${data}>
     ${icon(ic)}
@@ -417,11 +418,12 @@ function drawer(it: IntentView): string {
     <dl class="facts">
       ${fact('Led by', esc(s.agent ?? ''))}
       ${fact('Helped by', esc(s.support.map((a) => agentLabel(a)).join(', ')))}
-      ${fact('Checked by', s.reviewer ? `${esc(agentLabel(s.reviewer))}${s.review ? ` · ${s.review.verdict === 'READY' ? 'ready' : 'not ready'} (round ${esc(s.review.iteration)})` : ''}` : '')}
+      ${fact('Checked by', s.reviewer ? `${esc(agentLabel(s.reviewer))}${s.review ? ` · ${s.review.verdict === 'READY' ? 'ready' : s.review.verdict === 'NOT-READY' ? 'not ready' : esc(s.review.verdict.toLowerCase())} (round ${esc(s.review.iteration)})` : ''}` : '')}
       ${fact('Started', s.startedAt ? `${esc(new Date(s.startedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }))}` : '')}
       ${fact('AI working', s.workMs ? dur(s.workMs) : '')}
       ${fact('Waiting on people', s.waitMs ? dur(s.waitMs) : '')}
       ${fact('Sent back', s.revisions ? `${s.revisions}×` : '')}
+      ${fact('Automatic checks', s.checks ? `${s.checks.passed} passed${s.checks.failed ? `, ${s.checks.failed} failed` : ''}` : '')}
       ${fact('Builds on', needsList.map(link).join(', '))}
       ${fact('Feeds into', feeds.map((o) => link(o.slug)).join(', '))}
       ${fact('Runs', s.perUnit ? 'once for each unit of work' : '')}
@@ -548,11 +550,14 @@ document.addEventListener('keydown', (e) => {
 window.addEventListener('message', (e: MessageEvent) => {
   const m = e.data as { type: string; snap?: Snapshot; mode?: typeof mode; presenter?: boolean; stage?: string; tab?: Tab };
   if (m.type === 'snapshot' && m.snap) {
+    const first = !snap;
     const changedIntent = snap?.intent?.dirName !== m.snap.intent?.dirName;
     snap = m.snap;
     if (m.mode) mode = m.mode;
     if (changedIntent && snap.intent && !stageOf(snap.intent, ui.stage)) ui.stage = undefined;
-    render();
+    // Don't close a dropdown the user has open; the next update will catch up.
+    if (!first && document.activeElement instanceof HTMLSelectElement) return;
+    render(true);
   } else if (m.type === 'show') {
     if (m.presenter !== undefined) ui.presenter = m.presenter;
     if (m.tab) ui.tab = m.tab;

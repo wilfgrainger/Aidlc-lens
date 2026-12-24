@@ -2,7 +2,7 @@
   "name": "aidlc-lens",
   "displayName": "AI-DLC Lens",
   "description": "A live, strictly read-only window onto AI-DLC workflows: what's happening now, what needs you, every output and every decision.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "aidlc-lens",
   "license": "MIT",
   "engines": {

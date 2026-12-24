@@ -68,6 +68,8 @@ export interface StageView extends StageDef {
   waitingSince?: number;
   lastFeedback?: string;
   review?: { reviewer: string; verdict: string; iteration: string; at: number };
+  /** Results of the framework's automatic checks on this stage's outputs. */
+  checks?: { passed: number; failed: number };
   artifacts: Artifact[];
   openQuestions: number;
 }
@@ -81,7 +83,7 @@ export interface PhaseView {
   planned: number;
 }
 
-export type AttentionKind = 'approval' | 'questions' | 'revising' | 'parked' | 'review';
+export type AttentionKind = 'approval' | 'ask' | 'questions' | 'revising' | 'parked' | 'review';
 
 export interface AttentionItem {
   kind: AttentionKind;

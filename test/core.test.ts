@@ -2,7 +2,8 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { decisionsMarkdown } from '../src/core/build';
+import { buildIntent, decisionsMarkdown } from '../src/core/build';
+import { BUILT_IN_STAGES } from '../src/core/catalog';
 import { stagesFromGraph } from '../src/core/catalog';
 import { countQuestions, mergeAudit, parseAudit, parseRegistry, parseState, registryMatches } from '../src/core/parse';
 import { loadSnapshot } from '../src/core/scan';
@@ -95,7 +96,7 @@ describe('a whole project', () => {
     expect(it_.currentStage).toBe('domain-design');
     const stage = (slug: string) => it_.stages.find((s) => s.slug === slug)!;
 
-    expect(stage('domain-design')).toMatchObject({ status: 'awaiting', agent: 'Architect', openQuestions: 1, waitMs: 12 * 60_000, workMs: 22 * 60_000 });
+    expect(stage('domain-design')).toMatchObject({ status: 'awaiting', agent: 'Architect', openQuestions: 1, waitMs: 14 * 60_000, workMs: 20 * 60_000, checks: undefined });
     expect(stage('domain-design').review).toMatchObject({ verdict: 'READY', iteration: '2' });
     expect(stage('scope-definition')).toMatchObject({ status: 'done', revisions: 1, workMs: 13 * 60_000, waitMs: 11 * 60_000 });
     expect(stage('scope-definition').lastFeedback).toContain('Keep the supplier portal in');
@@ -129,6 +130,63 @@ describe('a whole project', () => {
     expect((await loadSnapshot(empty)).state).toBe('none');
     rmSync(empty, { recursive: true, force: true });
   });
+});
+
+describe('audit shapes seen in a real AI-DLC run', () => {
+  const T0 = Date.parse('2026-01-01T10:00:00Z');
+  const block = (min: number, event: string, fields: Record<string, string>) =>
+    `## x\n**Timestamp**: ${new Date(T0 + min * 60_000).toISOString().replace('.000Z', 'Z')}\n**Event**: ${event}\n${Object.entries(fields).map(([k, v]) => `**${k}**: ${v}`).join('\n')}\n\n---\n`;
+  const build = (rows: string, extra: string, events: string[], now = 60) =>
+    buildIntent(
+      {
+        dirName: '260101-x', path: '/p', statePath: '/p/aidlc-state.md', files: [], auditShards: 1, active: true,
+        state: parseState(`# AI-DLC State Tracking\n\n## Runtime State\n${extra}\n## Stage Progress\n### CONSTRUCTION PHASE\n${rows}\n## Current Status\n- **Current Stage**: functional-design\n- **Status**: Running\n`),
+        events: parseAudit(events.join('\n'), 'a.md'),
+      },
+      BUILT_IN_STAGES,
+      T0 + now * 60_000,
+    );
+  const rows = '- [-] functional-design — EXECUTE\n- [ ] code-generation — EXECUTE\n';
+
+  it('shows a question the AI is waiting on, and pairs it with its answer', () => {
+    const ask = block(5, 'DECISION_RECORDED', { Stage: 'functional-design', Decision: 'Which database?', Options: 'Postgres,DynamoDB', 'Question Id': 'q1', 'Question Type': 'clarify' });
+    const open = build(rows, '', [block(0, 'STAGE_STARTED', { Stage: 'functional-design', Agent: 'aidlc-architect-agent' }), ask]);
+    expect(open.attention).toMatchObject([{ kind: 'ask', title: 'Which database?', points: ['Postgres', 'DynamoDB'] }]);
+    expect(open.waiting).toBe(true);
+    expect(open.stages[0]).toMatchObject({ workMs: 5 * 60_000, waitMs: 55 * 60_000 });
+
+    const answered = build(rows, '', [block(0, 'STAGE_STARTED', { Stage: 'functional-design' }), ask, block(8, 'QUESTION_ANSWERED', { Stage: 'functional-design', Details: 'Postgres', 'Person Reply': '1', 'Git Name': 'Sam' })]);
+    expect(answered.attention).toEqual([]);
+    expect(answered.feed.at(-1)).toMatchObject({ kind: 'decision', title: 'Which database?', detail: 'Postgres', who: 'Sam' });
+  });
+
+  it('treats a unit checkpoint as an approval that needs someone', () => {
+    const v = build(rows, '- **Active Unit**: cart\n- **Unit Stage**: code-generation\n', [
+      block(0, 'UNIT_STARTED', { Stage: 'code-generation', Unit: 'cart' }),
+      block(9, 'DECISION_RECORDED', { Stage: 'code-generation', Unit: 'cart', Checkpoint: 'Construction Unit Approval', 'Question Type': 'unit-checkpoint', Options: 'Approve,Request Changes' }),
+    ]);
+    expect(v.attention).toMatchObject([{ kind: 'approval', title: 'Approve unit cart', unit: 'cart' }]);
+    // The unit's own stage is live even though Current Stage has not moved.
+    expect(v.stages.find((s) => s.slug === 'code-generation')).toMatchObject({ status: 'active', workMs: 9 * 60_000 });
+    expect(v.currentStage).toBe('code-generation');
+  });
+
+  it('does not count jumps and redos as being sent back, and stops the clock on a stage that was left', () => {
+    const v = build('- [ ] functional-design — EXECUTE\n- [-] code-generation — EXECUTE\n', '', [
+      block(0, 'STAGE_STARTED', { Stage: 'code-generation' }),
+      block(10, 'STAGE_JUMPED', { Direction: 'backward', Source: 'code-generation', Target: 'functional-design' }),
+      block(10, 'GATE_REJECTED', { Stage: 'functional-design', Unit: 'cart', Reopen: 'jump', Feedback: 'synthetic' }),
+      block(10, 'STAGE_STARTED', { Stage: 'functional-design' }),
+    ], 3000);
+    expect(v.totals.revisions).toBe(0);
+    expect(v.stages.find((s) => s.slug === 'code-generation')!.workMs).toBe(10 * 60_000);
+    expect(v.feed.some((x) => x.kind === 'rejected')).toBe(false);
+  });
+});
+
+it('only treats a line-start [Answer]: outside code blocks as an answer slot', () => {
+  const q = countQuestions('Leave blank to skip: [Answer]:\n```\n[Answer]:\n```\n## Q1. [Dev] Real one?\n[Answer]:\n');
+  expect(q).toMatchObject({ total: 1, open: 1, firstOpenLine: 6, items: [{ q: 'Real one?', a: '' }] });
 });
 
 it('never imports an API that can change files', () => {

@@ -161,7 +161,17 @@ export function buildIntent(raw: RawIntent, catalog: StageDef[], now: number): I
     tm.segments.push({ kind, from: at, to: at, open: true });
   };
 
-  const gates = new Map<string, { stage: string; unit?: string; since: number; artifacts?: string }>();
+  const gates = new Map<string, { stage: string; unit?: string; since: number; artifacts?: string; checkpoint?: string }>();
+  const asks = new Map<string, { stage?: string; unit?: string; at: number; text: string; options: string[]; approval: boolean; checkpoint?: string }>();
+  const dropAsks = (stage?: string, unit?: string) => {
+    for (const [id, q] of asks) if (q.stage === stage && (!unit || q.unit === unit)) asks.delete(id);
+  };
+  const sensors = new Map<string, { passed: number; failed: number }>();
+  // Approvals do not always repeat the stage, so fall back to closing every gate for that unit.
+  const closeGate = (key: string, unit?: string) => {
+    if (gates.delete(key) || !unit) return;
+    for (const [k, g] of gates) if (g.unit === unit) gates.delete(k);
+  };
   const feed: FeedItem[] = [];
   const stageName = (slug?: string) => (slug ? (defs.get(slug)?.name ?? titleFromSlug(slug)) : '');
 
@@ -195,15 +205,26 @@ export function buildIntent(raw: RawIntent, catalog: StageDef[], now: number): I
         push({ kind: 'stage', title: `${stageName(stage)} started`, who: agentLabel(x['Agent']) || undefined });
         break;
       }
+      case 'SENSOR_PASSED':
+      case 'SENSOR_FAILED': {
+        const slug = x['Stage slug'] || stage;
+        if (!slug) break;
+        const n = sensors.get(slug) ?? { passed: 0, failed: 0 };
+        n[e.event === 'SENSOR_PASSED' ? 'passed' : 'failed']++;
+        sensors.set(slug, n);
+        break;
+      }
       case 'STAGE_AWAITING_APPROVAL':
         if (!stage) break;
+        dropAsks(stage, unit);
         open(t(stage), 'wait', e.at);
         gates.set(key, { stage, unit, since: e.at, artifacts: x['Artifacts'] });
         break;
       case 'GATE_APPROVED':
         if (!stage) break;
         close(t(stage), e.at);
-        gates.delete(key);
+        closeGate(key, unit);
+        dropAsks(stage, unit);
         push({
           kind: 'approved',
           title: `${stageName(stage)} approved`,
@@ -213,17 +234,25 @@ export function buildIntent(raw: RawIntent, catalog: StageDef[], now: number): I
         break;
       case 'GATE_REJECTED': {
         if (!stage) break;
+        closeGate(key, unit);
+        dropAsks(stage, unit);
+        // Jumps and redos reopen a stage with a synthetic rejection. Nobody sent it back.
+        if (x['Reopen'] || x['Recovered']) {
+          close(t(stage), e.at);
+          if (x['Reopen']) push({ kind: 'skipped', title: `${stageName(stage)} reopened`, detail: unit ? `Unit ${unit}` : undefined });
+          break;
+        }
         const tm = t(stage);
         tm.revisions++;
         tm.lastFeedback = short(x['Feedback'], 600);
         open(tm, 'work', e.at);
-        gates.delete(key);
         push({ kind: 'rejected', title: `${stageName(stage)} sent back`, detail: short(x['Feedback'], 600), who });
         break;
       }
       case 'STAGE_COMPLETED':
         if (!stage) break;
         close(t(stage), e.at);
+        dropAsks(stage);
         t(stage).completedAt = e.at;
         break;
       case 'STAGE_SKIPPED':
@@ -233,14 +262,45 @@ export function buildIntent(raw: RawIntent, catalog: StageDef[], now: number): I
         push({ kind: 'skipped', title: `${stageName(stage)} skipped`, detail: short(x['Reason']) });
         break;
       case 'STAGE_JUMPED':
+        if (x['Source']) {
+          close(t(x['Source']), e.at);
+          for (const [k, g] of gates) if (g.stage === x['Source']) gates.delete(k);
+        }
         push({ kind: 'skipped', title: `Jumped to ${stageName(x['Target']) || x['Target'] || 'another stage'}`, detail: short(x['Source'] ? `From ${stageName(x['Source'])}` : undefined) });
         break;
+      case 'DECISION_RECORDED': {
+        // Despite the name, this is the framework recording a question it has just put to the person.
+        const type = x['Question Type'] ?? '';
+        if (stage) {
+          for (const [id, q] of asks) if (q.stage === stage && q.unit === unit) asks.delete(id); // one question at a time
+          open(t(stage), 'wait', e.at);
+        }
+        asks.set(x['Question Id'] || `${e.at}:${e.pos}`, {
+          stage,
+          unit,
+          at: e.at,
+          text: x['Decision'] || x['Checkpoint'] || 'A question',
+          options: (x['Options'] ?? '').split(',').map((o) => o.trim()).filter(Boolean),
+          approval: /^(unit-checkpoint|swarm-batch)$/.test(type) || /unit approval/i.test(x['Checkpoint'] ?? ''),
+          checkpoint: x['Checkpoint'] || undefined,
+        });
+        break;
+      }
       case 'QUESTION_ANSWERED':
-        push({ kind: 'question', title: 'Question answered', detail: short(x['Person Reply'] || x['Details'], 600), who });
+      case 'SUMMARY_CONFIRMATION_RECORDED': {
+        // Answers do not name their question, so pair each with the question open on that stage.
+        const hit = [...asks].reverse().find(([, q]) => q.stage === stage && (!unit || q.unit === unit));
+        if (hit) asks.delete(hit[0]);
+        if (stage) open(t(stage), 'work', e.at);
+        const answer = x['Details'] || x['Person Reply'];
+        push({
+          kind: hit && hit[1].options.length ? 'decision' : 'question',
+          title: hit ? hit[1].text : 'Answer recorded',
+          detail: short(answer, 600),
+          who: who ?? (x['Answer Source'] ? 'chosen by the AI' : undefined),
+        });
         break;
-      case 'DECISION_RECORDED':
-        push({ kind: 'decision', title: short(x['Decision'], 160) ?? 'Decision recorded', detail: short(x['Options'], 400), who });
-        break;
+      }
       case 'REVIEW_COMPLETED':
         if (stage) t(stage).review = { reviewer: agentLabel(x['Reviewer']), verdict: x['Verdict'] ?? '', iteration: x['Iteration'] ?? '', at: e.at };
         push({
@@ -251,9 +311,21 @@ export function buildIntent(raw: RawIntent, catalog: StageDef[], now: number): I
         });
         break;
       case 'UNIT_STARTED':
-      case 'UNIT_COMPLETED':
-        if (unit) push({ kind: 'unit', title: `Unit ${unit} ${e.event === 'UNIT_STARTED' ? 'started' : 'completed'}` });
+      case 'UNIT_RESUMED':
+        if (stage) {
+          t(stage).startedAt ??= e.at;
+          open(t(stage), 'work', e.at);
+        }
+        if (unit && e.event === 'UNIT_STARTED') push({ kind: 'unit', title: `Unit ${unit} started` });
         break;
+      case 'UNIT_PAUSED':
+        if (stage) close(t(stage), e.at);
+        break;
+      case 'UNIT_COMPLETED':
+        if (stage) close(t(stage), e.at);
+        if (unit) push({ kind: 'unit', title: `Unit ${unit} completed` });
+        break;
+
     }
   }
   for (const tm of timing.values()) {
@@ -264,7 +336,9 @@ export function buildIntent(raw: RawIntent, catalog: StageDef[], now: number): I
   /* ----- files on disk ----- */
   const byStage = new Map<string, Artifact[]>();
   const loose: Artifact[] = [];
+  const rowStatus = new Map(state.rows.map((r) => [r.slug, r.status]));
   for (const file of raw.files) {
+    if (file.stage && (rowStatus.get(file.stage) ?? 'excluded') === 'excluded') continue;
     const a = classify(file, defs);
     if (!a) continue;
     if (a.stage) {
@@ -279,12 +353,14 @@ export function buildIntent(raw: RawIntent, catalog: StageDef[], now: number): I
 
   /* ----- stages, in the order the state file lists them ----- */
   const current = f('Current Stage');
+  const unitStageNow = f('Unit Stage');
   const stages: StageView[] = state.rows.map((row) => {
     const def = defs.get(row.slug)!;
     const tm = timing.get(row.slug);
     let status = row.status;
     // Older state files leave the current stage's box empty.
-    if (status === 'pending' && row.slug === current && workflowStatus === 'running') status = 'active';
+    // With unit-by-unit construction, Current Stage stays on the first unit stage while Unit Stage moves.
+    if (status === 'pending' && (row.slug === current || row.slug === unitStageNow) && workflowStatus === 'running') status = 'active';
     const artifacts = byStage.get(row.slug) ?? [];
     const segments = tm?.segments ?? [];
     const sum = (kind: Segment['kind']) => segments.filter((s) => s.kind === kind).reduce((n, s) => n + (s.to - s.from), 0);
@@ -304,6 +380,7 @@ export function buildIntent(raw: RawIntent, catalog: StageDef[], now: number): I
       waitingSince: status === 'awaiting' ? (lastWait?.from ?? gates.get(`${row.slug}|`)?.since) : undefined,
       lastFeedback: tm?.lastFeedback,
       review: tm?.review,
+      checks: sensors.get(row.slug),
       artifacts,
       openQuestions: artifacts.reduce((n, a) => n + (a.questions?.open ?? 0), 0),
     };
@@ -344,7 +421,11 @@ export function buildIntent(raw: RawIntent, catalog: StageDef[], now: number): I
   }
   const bestFile = (s?: StageView, unit?: string) => {
     const list = (s?.artifacts ?? []).filter((a) => !unit || a.unit === unit);
-    return list.find((a) => a.kind === 'key') ?? list.find((a) => a.kind === 'output');
+    const key = list.find((a) => a.kind === 'key');
+    if (key) return key;
+    // No single review document: prefer the overview-style output over whichever sorts first.
+    const outs = list.filter((a) => a.kind === 'output');
+    return outs.find((a) => /^(architecture|overview|summary|README)\b/i.test(a.name)) ?? outs[0];
   };
   const seenGate = new Set<string>();
   for (const s of stages) {
@@ -373,6 +454,23 @@ export function buildIntent(raw: RawIntent, catalog: StageDef[], now: number): I
       since: g.since,
       path: bestFile(s, g.unit)?.path,
     });
+  }
+  for (const q of asks.values()) {
+    const s = stages.find((st) => st.slug === q.stage);
+    if (s && (s.status === 'done' || s.status === 'skipped' || s.status === 'awaiting')) continue;
+    if (q.approval) {
+      attention.push({
+        kind: 'approval',
+        title: q.unit ? `Approve unit ${q.unit}` : `Approve ${s?.name ?? 'this checkpoint'}`,
+        detail: `${q.checkpoint ?? 'Checkpoint'}${s ? ` at ${s.name}` : ''}. Answer in the AI chat.`,
+        stage: q.stage,
+        unit: q.unit,
+        since: q.at,
+        path: bestFile(s, q.unit)?.path,
+      });
+    } else {
+      attention.push({ kind: 'ask', title: q.text, detail: s ? `The AI is asking, in ${s.name}. Answer in the AI chat.` : 'The AI is asking. Answer in the AI chat.', points: q.options, stage: q.stage, unit: q.unit, since: q.at });
+    }
   }
   for (const s of stages) {
     if (s.status === 'revising') {
@@ -425,7 +523,7 @@ export function buildIntent(raw: RawIntent, catalog: StageDef[], now: number): I
     done,
     planned,
     currentStage: status === 'running' || status === 'parked' ? (unitStage && defs.has(unitStage) ? unitStage : current) : undefined,
-    waiting: attention.some((a) => a.kind === 'approval'),
+    waiting: attention.some((a) => a.kind === 'approval' || a.kind === 'ask'),
     updatedAt: parseTime(f('Last Updated')) ?? lastEventAt,
     path: raw.path,
     statePath: raw.statePath,

@@ -1,3 +1,4 @@
+import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { decisionsMarkdown } from './core/build';
@@ -116,7 +117,12 @@ class Lens implements vscode.Disposable {
     if (!root) return;
     for (const glob of ['aidlc/**', '{.claude,.kiro,.codex,.aidlc,.cursor}/tools/data/*.json', '.aidlc-version']) {
       const w = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(root, glob));
-      const hit = () => this.refreshSoon();
+      // The engine rewrites its private scratch files constantly; only its audit copies matter here.
+      const hit = (uri: vscode.Uri) => {
+        const p = uri.path;
+        if (p.includes('/.aidlc-engine/') && !p.includes('/audit/')) return;
+        this.refreshSoon();
+      };
       this.watchers.push(w, w.onDidChange(hit), w.onDidCreate(hit), w.onDidDelete(hit));
     }
   }
@@ -169,12 +175,16 @@ class Lens implements vscode.Disposable {
     if (!it || !on || it.status === 'archived') return this.status.hide();
     const cur = it.stages.find((s) => s.slug === it.currentStage);
     const gate = it.attention.find((a) => a.kind === 'approval');
+    const ask = it.attention.find((a) => a.kind === 'ask');
     this.status.backgroundColor = undefined;
     this.status.command = 'aidlcLens.openDashboard';
     if (gate) {
       this.status.text = `$(bell-dot) AI-DLC: ${gate.title}`;
       this.status.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
       this.status.command = 'aidlcLens.openWaiting';
+    } else if (ask) {
+      this.status.text = `$(question) AI-DLC: waiting for your answer`;
+      this.status.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
     } else if (it.status === 'complete') this.status.text = `$(pass-filled) AI-DLC: ${it.label} complete`;
     else if (it.status === 'parked') this.status.text = `$(debug-pause) AI-DLC: ${it.label} parked`;
     else this.status.text = `$(sync~spin) AI-DLC: ${cur?.name ?? it.label}`;
@@ -185,15 +195,17 @@ class Lens implements vscode.Disposable {
   /** Tell the user once when a new approval starts waiting. */
   private announce() {
     const it = this.snap.intent;
-    const gates = new Set((it?.attention ?? []).filter((a) => a.kind === 'approval').map((a) => `${it!.dirName}|${a.stage}|${a.unit ?? ''}`));
+    const wants = (a: { kind: string }) => a.kind === 'approval' || a.kind === 'ask';
+    const keyOf = (a: { kind: string; stage?: string; unit?: string; title: string }) => `${it!.dirName}|${a.kind}|${a.stage}|${a.unit ?? ''}|${a.kind === 'ask' ? a.title : ''}`;
+    const gates = new Set((it?.attention ?? []).filter(wants).map(keyOf));
     const before = this.gatesFor === it?.dirName ? this.seenGates : undefined;
     this.seenGates = gates;
     this.gatesFor = it?.dirName;
     if (!before || this.demo || !it || !vscode.workspace.getConfiguration('aidlcLens').get<boolean>('notifyOnApproval', true)) return;
     for (const a of it.attention) {
-      if (a.kind !== 'approval' || before.has(`${it.dirName}|${a.stage}|${a.unit ?? ''}`)) continue;
+      if (!wants(a) || before.has(keyOf(a))) continue;
       const open = a.path ? 'Open output' : undefined;
-      void vscode.window.showInformationMessage(`AI-DLC is waiting for you: ${a.title}`, ...(open ? [open, 'Dashboard'] : ['Dashboard'])).then((pick) => {
+      void vscode.window.showInformationMessage(a.kind === 'ask' ? `AI-DLC is asking: ${a.title}` : `AI-DLC is waiting for you: ${a.title}`, ...(open ? [open, 'Dashboard'] : ['Dashboard'])).then((pick) => {
         if (pick === 'Open output' && a.path) void this.open(a.path);
         else if (pick === 'Dashboard') this.openDashboard({ stage: a.stage });
       });
@@ -203,8 +215,16 @@ class Lens implements vscode.Disposable {
   /** Open a file from the workspace. Paths from the webview are checked against the workspace folder first. */
   async open(file: string, line?: number, asText = false) {
     if (this.demo) return void vscode.window.showInformationMessage('This is demo data, so there is no file to open.');
-    const full = path.resolve(file);
-    if (!this.root || !(full + path.sep).startsWith(path.resolve(this.root) + path.sep)) return;
+    if (!this.root) return;
+    // Resolve links first, so a link inside the workspace cannot point this at a file outside it.
+    let full: string;
+    let home: string;
+    try {
+      [full, home] = await Promise.all([fs.realpath(path.resolve(file)), fs.realpath(this.root)]);
+    } catch {
+      return void vscode.window.showWarningMessage(`Could not open ${path.basename(file)}. It may have been moved.`);
+    }
+    if (!(full + path.sep).startsWith(home + path.sep)) return;
     const uri = vscode.Uri.file(full);
     const preview = vscode.workspace.getConfiguration('aidlcLens').get<string>('openMarkdownAs', 'preview') === 'preview';
     try {
