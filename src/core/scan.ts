@@ -3,7 +3,7 @@ import * as path from 'node:path';
 import { buildIntent, type RawFile, type RawIntent } from './build';
 import { BUILT_IN_STAGES, stagesFromGraph } from './catalog';
 import { findDiagrams } from './diagrams';
-import { countQuestions, mergeAudit, parseAudit, parseRegistry, parseState, parseTime, registryMatches, type RegistryEntry } from './parse';
+import { countQuestions, openFindings, mergeAudit, parseAudit, parseRegistry, parseState, parseTime, registryMatches, type RegistryEntry } from './parse';
 import { parseUsage } from './usage';
 import type { Diagram, HealthRow, IntentSummary, IntentView, Snapshot, StageDef } from './types';
 
@@ -123,6 +123,10 @@ async function walk(root: string, recordDir: string): Promise<RawFile[]> {
           if (/-questions\.md$/.test(e.name)) {
             const text = await readText(full, 1024 * 1024);
             if (text !== undefined) file.questions = countQuestions(text);
+          }
+          if (/\/reviews\/[^/]+\.md$/.test(file.rec)) {
+            const text = await readText(full, 1024 * 1024);
+            if (text !== undefined) file.findings = openFindings(text);
           }
           out.push(file);
         } catch {

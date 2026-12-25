@@ -57,8 +57,16 @@ export interface Artifact {
   mtime: number;
   size: number;
   /** Questions files only. */
-  questions?: { total: number; open: number; firstOpenLine?: number; items: { q: string; a: string; line: number }[] };
+  questions?: { total: number; open: number; firstOpenLine?: number; items: QuestionItem[] };
   diagrams?: Diagram[];
+  /** AI reviews only: what the reviewer still wants looked at, worst first. */
+  findings?: Finding[];
+}
+
+export interface Finding {
+  id: string;
+  severity: string;
+  text: string;
 }
 
 export interface Segment {
@@ -100,6 +108,24 @@ export interface PhaseView {
 
 export type AttentionKind = 'approval' | 'ask' | 'questions' | 'revising' | 'parked' | 'review';
 
+/** One question in a questions file. */
+export interface QuestionItem {
+  /** Its number, from a heading such as "Q3. Who owns the data?". */
+  n?: number;
+  /** Who it is for, when the AI has marked it, such as "product owner". */
+  who?: string;
+  /** The question as written, without its number or who it is for. */
+  q: string;
+  /** The choices offered, keyed by letter. */
+  options: { key: string; text: string }[];
+  /** A document the question points to, such as "options.md". */
+  see?: string;
+  /** The answer, or an empty string when it is still open. */
+  a: string;
+  /** 1-based line of the answer tag. */
+  line: number;
+}
+
 export interface AttentionItem {
   kind: AttentionKind;
   title: string;
@@ -109,6 +135,8 @@ export interface AttentionItem {
   since?: number;
   /** Short lines shown under the title, such as the questions themselves. */
   points?: string[];
+  /** Several questions asked in one go, to be gone through one at a time. */
+  questions?: QuestionItem[];
   /** File to open, with an optional 1-based line. */
   path?: string;
   line?: number;
@@ -185,7 +213,6 @@ export interface IntentView extends IntentSummary {
   statePath: string;
   project?: string;
   projectType?: string;
-  plan?: string;
   depth?: string;
   testStrategy?: string;
   startedAt?: number;

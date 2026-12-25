@@ -1,6 +1,6 @@
 import { isDecision, notChosen } from '../core/build';
 import { agentLabel, PHASES, titleFromSlug } from '../core/catalog';
-import { headline, splitAttention, stopwatch } from '../core/lead';
+import { firstToRead, headline, splitAttention, stopwatch } from '../core/lead';
 import { axisSpans, timeScale } from '../core/timescale';
 import type { FileHit } from '../core/search';
 import type { Artifact, AttentionItem, Diagram, FeedItem, IntentView, Snapshot, StageStatus, StageView, TokenCount } from '../core/types';
@@ -28,11 +28,13 @@ interface UiState {
   groups: Record<string, boolean>;
   /** The diagram filling the screen. */
   viewer?: { path: string; title: string; before: boolean };
+  /** Which of several waiting questions presenter mode is on, counting from 0. */
+  asking: number;
   /** What is typed in the search box. While it holds something, the results replace the tab. */
   search: string;
 }
 const saved = (vscode.getState() as Partial<UiState> | undefined) ?? {};
-const ui: UiState = { tab: 'overview', presenter: false, filter: 'all', showExcluded: false, showSupporting: false, query: '', groups: {}, ...saved, search: '' };
+const ui: UiState = { tab: 'overview', presenter: false, filter: 'all', showExcluded: false, showSupporting: false, query: '', groups: {}, asking: 0, ...saved, search: '' };
 let snap: Snapshot | undefined;
 interface Preview {
   text?: string;
@@ -138,7 +140,31 @@ function timer(since?: number, label = ''): string {
   return since === undefined ? '' : `<div class="clock"><b data-since="${since}">${stopwatch(now() - since)}</b><span>${esc(label)}</span></div>`;
 }
 
-const optionList = (a?: AttentionItem) => (a?.kind === 'ask' && a.points?.length ? `<ul class="options">${a.points.map((p) => `<li>${esc(p)}</li>`).join('')}</ul>` : '');
+/** The choices for a waiting question, numbered as they are in the chat. */
+const optionList = (a?: AttentionItem) => (a?.kind === 'ask' && a.points?.length ? `<ol class="options">${a.points.map((p) => `<li>${esc(p)}</li>`).join('')}</ol>` : '');
+const sentence = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+
+/** The first few of several waiting questions. */
+function askedList(a: AttentionItem | undefined, max: number): string {
+  const qs = a?.questions;
+  if (!qs) return '';
+  const more = qs.length - max;
+  return `<ul class="options">${qs.slice(0, max).map((q) => `<li>${q.who ? `<span class="role">${esc(sentence(q.who))}</span>` : ''}${esc(q.q)}</li>`).join('')}</ul>${more > 0 ? `<p class="muted">and ${more} more</p>` : ''}`;
+}
+const askedButton = (go: string) => `<button class="btn primary" ${go}>${icon('screen')} Go through them one by one</button>`;
+
+/** One of several waiting questions, large, with its choices numbered as they are in the chat. */
+function askedOne(a: AttentionItem): string {
+  const qs = a.questions!;
+  const at = Math.min(Math.max(0, ui.asking), qs.length - 1);
+  const q = qs[at];
+  const step = (by: number, label: string, off: boolean) => `<button class="btn" ${act('asking', { by })}${off ? ' disabled' : ''}>${label}</button>`;
+  return `<p class="show-who"><b>${q.n === undefined ? `Question ${at + 1}` : `Q${q.n}`}</b>${q.who ? ` for the ${esc(q.who)}` : ''}</p>
+    <h1 class="long">${esc(q.q)}</h1>
+    ${q.options.length ? `<ol class="options">${q.options.map((o) => `<li>${esc(o.text)}</li>`).join('')}</ol>` : ''}
+    <div class="show-step">${step(-1, '‹ Back', at === 0)}<span>${at + 1} of ${qs.length}</span>${step(1, 'Next ›', at === qs.length - 1)}<span class="muted">Use ← and →. Type the answers in the AI chat.</span></div>`;
+}
+
 const readButton = (a?: AttentionItem) => (a?.path ? `<button class="btn primary" ${act('open', { path: a.path, line: a.line })}>${icon('file')} Read ${esc(a.path.split(/[\\/]/).pop())}</button>` : '');
 
 function attentionCard(a: AttentionItem): string {
@@ -146,7 +172,7 @@ function attentionCard(a: AttentionItem): string {
   const data = a.path ? act('open', { path: a.path, line: a.line }) : act('stage', { stage: a.stage });
   return `<button class="need need-${a.kind}" ${data}>
     ${icon(ic)}
-    <span class="need-body"><b>${esc(a.title)}</b>${a.detail ? `<span>${esc(a.detail)}</span>` : ''}${a.points?.length ? `<ul class="points">${a.points.map((p) => `<li>${esc(p)}</li>`).join('')}</ul>` : ''}</span>
+    <span class="need-body"><b>${esc(a.title)}</b>${a.detail ? `<span>${esc(a.detail)}</span>` : ''}${a.points?.length ? `<ul class="points">${a.points.slice(0, 6).map((p) => `<li>${esc(p)}</li>`).join('')}</ul>` : ''}${(a.points?.length ?? 0) > 6 ? `<span>and ${a.points!.length - 6} more</span>` : ''}</span>
     ${a.since ? `<span class="need-since" title="${esc(new Date(a.since).toLocaleString())}">${esc(dur(Math.max(0, now() - a.since)))}</span>` : ''}
   </button>`;
 }
@@ -237,13 +263,12 @@ function sidebar(s: Snapshot): string {
   <section class="side">
     <button class="side-top st-${h.cls}${flashing(h.stage?.slug)}" ${act('stage', { stage: h.stage?.slug })}>
       ${ring(it.done, it.planned, 'sm')}
-      <span class="side-title"><span class="eyebrow">${esc(h.word)}</span><b>${esc(h.title)}</b><span class="muted">${esc(it.label)}${it.scope ? ` · ${esc(titleFromSlug(it.scope))}` : ''}</span></span>
+      <span class="side-title"><span class="eyebrow">${esc(h.word)}</span><b>${esc(h.title)}</b><span class="muted">${esc(it.label)}${it.scope && titleFromSlug(it.scope) !== it.label ? ` · ${esc(titleFromSlug(it.scope))}` : ''}</span></span>
     </button>
-    ${optionList(lead)}
-    ${readButton(lead)}
+    ${lead?.questions ? askedList(lead, 3) + askedButton(act('command', { id: 'aidlcLens.presenter' })) : optionList(lead) + readButton(lead)}
     <div class="side-actions">
       <button class="btn${lead?.path ? '' : ' primary'}" ${act('command', { id: 'aidlcLens.openDashboard' })}>Dashboard</button>
-      <button class="btn" ${act('command', { id: 'aidlcLens.presenter' })}>${icon('screen')} Present</button>
+      ${lead?.questions ? '' : `<button class="btn" ${act('command', { id: 'aidlcLens.presenter' })}>${icon('screen')} Present</button>`}
     </div>
     ${rest.length ? `<h3>${lead ? 'Also' : 'Needs you'}</h3>${rest.map(attentionCard).join('')}` : ''}
     <p class="side-plain">${esc(it.quiet ? h.sub : (h.plain ?? h.sub))}</p>
@@ -270,18 +295,18 @@ function overview(it: IntentView): string {
         <span class="eyebrow">${statusIcon(h.cls as Look)} ${esc(h.word)}</span>
         <h1${h.title.length > 60 ? ' class="long"' : ''}>${esc(h.title)}</h1>
         ${h.plain ? `<p class="lead">${esc(h.plain)}</p>` : ''}
-        ${optionList(lead)}
+        ${askedList(lead, 4) || optionList(lead)}
         <p class="muted">${esc(h.sub)}</p>
         ${lead?.kind === 'revising' && lead.detail ? `<p class="note warn"><b>The feedback</b><br>${esc(lead.detail)}</p>` : ''}
         <div class="hero-actions">
-          ${readButton(lead)}
+          ${lead?.questions ? `${askedButton(act('presenter'))}<button class="btn" ${act('open', { path: lead.path, line: lead.line })}>${icon('file')} Open the questions file</button>` : readButton(lead)}
           ${h.stage ? `<button class="btn" ${act('stage', { stage: h.stage.slug })}>Stage details</button>` : ''}
           <span class="muted">${esc([h.stage?.agent && `Led by ${h.stage.agent}`, it.activeUnit && `unit ${it.activeUnit}`, h.stage?.revisions && `sent back ${h.stage.revisions}×`].filter(Boolean).join(' · '))}</span>
         </div>
       </div>
       ${timer(h.since, h.sinceLabel)}
     </section>
-    ${fig ? `<section class="card picture"><h3>The picture <button class="link" ${act('tab', { tab: 'diagrams' })}>All ${figures(it).length}</button></h3>${figure(fig)}</section>` : ''}</div>
+    ${fig ? `<section class="card picture"><h3>The picture <button class="link" ${act('tab', { tab: 'diagrams' })}>All ${figures(it).length}</button></h3>${figure(fig, isWide(fig) ? 'wide' : '')}</section>` : ''}</div>
     <section class="card">
       ${rest.length ? `<h3>${lead ? 'Also needs a look' : 'Needs a look'}</h3><div class="needs">${rest.map(attentionCard).join('')}</div>` : ''}
       <h3>Up next</h3>${
@@ -321,11 +346,15 @@ function presenter(s: Snapshot, it: IntentView): string {
   const { lead, rest } = splitAttention(it);
   const h = headline(it, lead);
   // One thing at a time: a question being asked now comes before questions left open in a file.
-  const open = lead?.kind === 'ask' ? undefined : rest.find((a) => a.kind === 'questions' && a.points?.length);
-  const more = open ? (stageOf(it, open.stage)?.artifacts.find((a) => a.path === open.path)?.questions?.open ?? 0) - open.points!.length : 0;
+  const open = lead?.kind === 'ask' ? undefined : (rest.find((a) => a.kind === 'questions' && a.points?.length) ?? rest.find((a) => a.kind === 'review' && a.points?.length));
+  const openCount = open?.kind === 'review' ? open.points!.length : (stageOf(it, open?.stage)?.artifacts.find((a) => a.path === open?.path)?.questions?.open ?? 0);
+  const shown = open?.points?.slice(0, 3) ?? [];
+  const more = openCount - shown.length;
   const next = upNext(it, 1)[0];
   const last = [...it.feed].reverse().find(isDecision);
-  const fig = mainFigure(it, h.stage?.slug ?? it.currentStage);
+  // A question gets the whole screen unless its own stage has drawn something. D still opens the diagram.
+  const drawn = mainFigure(it, h.stage?.slug ?? it.currentStage);
+  const fig = lead?.kind === 'ask' && (lead.questions || drawn?.stage?.slug !== lead.stage) ? undefined : drawn;
   const stacked = !!fig && isWide(fig);
   return `<div class="show st-${h.cls}${stacked ? ' stacked' : ''}">
     ${banner(s)}
@@ -333,10 +362,10 @@ function presenter(s: Snapshot, it: IntentView): string {
       <span class="show-tools"><span class="muted">${it.done} of ${it.planned} stages</span><button class="btn" ${act('presenter')} title="Esc">Exit presenter</button></span></header>
     <div class="show-body${fig ? ' with-figure' : ''}"><main class="show-main">
       <div class="show-state${flashing(h.stage?.slug)}"><span class="show-word">${statusIcon(h.cls as Look)} ${esc(h.word)}</span>${timer(h.since, h.sinceLabel)}</div>
-      <h1${h.title.length > 60 ? ' class="long"' : ''}>${esc(h.title)}</h1>
-      ${optionList(lead) || (it.quiet || h.plain ? `<p class="show-plain">${esc(it.quiet ? h.sub : h.plain)}</p>` : '')}
-      ${open ? `<div class="show-open"><span class="eyebrow">Still to answer${more > 0 ? ` · ${more} more in the file` : ''}</span><ul class="options">${open.points!.map((p) => `<li>${esc(p)}</li>`).join('')}</ul></div>` : ''}
-      ${readButton(lead)}
+      ${lead?.questions ? askedOne(lead) : `<h1${h.title.length > 60 ? ' class="long"' : ''}>${esc(h.title)}</h1>
+      ${optionList(lead) || (it.quiet || h.plain ? `<p class="show-plain">${esc(it.quiet ? h.sub : h.plain)}</p>` : '')}`}
+      ${open ? `<div class="show-open"><span class="eyebrow">${open.kind === 'review' ? 'The AI reviewer still has doubts' : 'Still to answer'}${more > 0 ? ` · ${more} more in the file` : ''}</span><ul class="options">${shown.map((p) => `<li title="${esc(p)}"><span>${esc(p)}</span></li>`).join('')}</ul></div>` : ''}
+      ${lead?.questions ? '' : readButton(lead)}
     </main>
     ${fig ? `<aside class="show-figure">${figure(fig, 'big', false)}<p><b>${esc(fig.d.title)}</b> <span class="muted">${esc(fig.stage?.name ?? '')} · click or press D to enlarge</span></p></aside>` : ''}</div>
     <footer>
@@ -541,7 +570,7 @@ function outputs(it: IntentView): string {
   const isOpen = (g: (typeof groups)[number], i: number) => !!q || (ui.groups[g.id] ?? (live ? !!g.status && g.status !== 'done' && g.status !== 'skipped' : i === 0));
   const shown = groups.flatMap((g, i) => (isOpen(g, i) ? g.files : []));
   const all = groups.flatMap((g) => g.files);
-  const picked = all.find((a) => a.path === ui.file) ?? shown.find((a) => a.kind === 'key') ?? shown.find(readable) ?? shown[0];
+  const picked = all.find((a) => a.path === ui.file) ?? firstToRead(shown) ?? shown[0];
   ui.file = picked?.path;
   if (wide.matches) wantPreview(picked);
   return `<div class="toolbar"><input class="search" type="search" placeholder="Filter outputs" value="${esc(ui.query)}" data-input="query" aria-label="Filter outputs">
@@ -791,8 +820,8 @@ function dashboard(s: Snapshot): string {
     <div class="top-title">
       <span class="eyebrow">${esc(s.rootName)}${s.spaces.length > 1 ? ` · space ${esc(s.space)}` : ''}</span>
       <h1>${esc(it.label)}</h1>
-      ${it.request ? `<p class="request">${esc(it.request)}</p>` : ''}
-      <div class="chips">${chip(it.scope && `${it.plan ?? titleFromSlug(it.scope)} plan`)}${chip(it.projectType)}${chip(it.depth && `${it.depth} depth`)}${chip(it.startedAt ? `Started ${ago(it.startedAt)}` : '')}${chip(`${it.done} of ${it.planned} stages`)}</div>
+      ${it.request ? `<p class="request" title="${esc(it.request)}">${esc(it.request)}</p>` : ''}
+      <div class="chips">${chip(it.scope && `${titleFromSlug(it.scope).replace(/ plan$/i, '')} plan`)}${chip(it.projectType)}${chip(it.depth && `${it.depth} depth`)}${chip(it.startedAt ? `Started ${ago(it.startedAt)}` : '')}${chip(`${it.done} of ${it.planned} stages`)}</div>
     </div>
     <div class="top-actions">
       <label class="find">${icon('search')}<input class="search" type="search" placeholder="Search everything" value="${esc(ui.search)}" data-input="search" aria-label="Search documents, decisions and stages" title="Search (press /)"></label>
@@ -879,6 +908,8 @@ root.addEventListener('click', (e) => {
     case 'presenter':
       ui.presenter = !ui.presenter;
       break;
+    case 'asking':
+      return moveAsk(Number(d.by));
     case 'diagram':
       opener = signature(el);
       ui.viewer = { path: d.path!, title: d.title ?? '', before: false };
@@ -957,6 +988,14 @@ function step(by: number) {
   render();
 }
 
+/** Moves to the next or previous waiting question, stopping at either end. */
+function moveAsk(by: number) {
+  const n = (snap?.intent && splitAttention(snap.intent).lead?.questions?.length) ?? 0;
+  if (!n) return;
+  ui.asking = Math.min(n - 1, Math.max(0, Math.min(ui.asking, n - 1) + by));
+  render();
+}
+
 document.addEventListener('keydown', (e) => {
   if (e.ctrlKey || e.metaKey || e.altKey) return;
   const typing = e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement;
@@ -979,7 +1018,14 @@ document.addEventListener('keydown', (e) => {
     else if (e.key === '-') zoom(root, 0.8);
     else if (e.key === '0') zoom(root, 'fit');
   } else if ((e.key === 'd' || e.key === 'D') && ui.presenter && snap?.intent) {
-    root.querySelector<HTMLElement>('.show-figure .figure')?.click();
+    const shown = root.querySelector<HTMLElement>('.show-figure .figure');
+    const fig = mainFigure(snap.intent, snap.intent.currentStage);
+    if (shown) return shown.click();
+    if (!fig) return;
+    ui.viewer = { path: fig.a.path, title: fig.d.title, before: false };
+    render();
+  } else if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && ui.presenter) {
+    moveAsk(e.key === 'ArrowRight' ? 1 : -1);
   } else if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && (e.target as HTMLElement).getAttribute?.('role') === 'tab') {
     const tabs = Array.from(root.querySelectorAll<HTMLElement>('[role="tab"]'));
     const next = tabs[(tabs.indexOf(e.target as HTMLElement) + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length];
@@ -1003,6 +1049,8 @@ window.addEventListener('message', (e: MessageEvent) => {
         flashUntil = Date.now() + 2500;
       }
     }
+    const askedAt = (s?: Snapshot) => s?.intent && splitAttention(s.intent).lead?.since;
+    if (!first && askedAt(snap) !== askedAt(m.snap)) ui.asking = 0;
     snap = m.snap;
     if (snap.intent) {
       const h = headline(snap.intent, splitAttention(snap.intent).lead);

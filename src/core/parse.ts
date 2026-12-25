@@ -1,4 +1,4 @@
-import type { StageStatus } from './types';
+import type { Finding, QuestionItem, StageStatus } from './types';
 
 /* ---------- aidlc-state.md ---------- */
 
@@ -216,15 +216,6 @@ export function registryMatches(entry: RegistryEntry, dirName: string): boolean 
 
 /* ---------- question files ---------- */
 
-export interface QuestionItem {
-  /** The question as written, without its "Q3." number. */
-  q: string;
-  /** The answer, or an empty string when it is still open. */
-  a: string;
-  /** 1-based line of the answer tag. */
-  line: number;
-}
-
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 
 export function countQuestions(text: string): { total: number; open: number; firstOpenLine?: number; items: QuestionItem[] } {
@@ -232,6 +223,9 @@ export function countQuestions(text: string): { total: number; open: number; fir
   let open = 0;
   let firstOpenLine: number | undefined;
   let heading = '';
+  let n: number | undefined;
+  let who: string | undefined;
+  let see: string | undefined;
   let fenced = false;
   let options = new Map<string, string>();
   const items: QuestionItem[] = [];
@@ -240,10 +234,15 @@ export function countQuestions(text: string): { total: number; open: number; fir
     if (fenced) return;
     const h = /^#{2,6}\s+(.+?)\s*$/.exec(line);
     if (h) {
-      heading = h[1].replace(/^Q(?:uestion)?\s*\d+[.:)]?\s*/i, '').replace(/^\[[^\]]+\]\s*/, '');
+      const parts = /^(?:Q(?:uestion)?\s*(\d+)[.:)]?\s*)?(?:\[([^\]]+)\]\s*)?(.*)$/i.exec(h[1])!;
+      n = parts[1] ? Number(parts[1]) : undefined;
+      who = parts[2]?.trim();
+      heading = parts[3];
+      see = undefined;
       options = new Map();
       return;
     }
+    see ??= /`(?:[^`]*\/)?([^`/]+\.md)`/.exec(line)?.[1];
     const opt = /^\s*([A-Z])[.)]\s+(.+?)\s*$/.exec(line);
     if (opt) options.set(opt[1], opt[2]);
     // The framework only treats a tag at the start of a line as an answer slot.
@@ -260,8 +259,62 @@ export function countQuestions(text: string): { total: number; open: number; fir
       // Answers are stored as option letters; show what was actually chosen.
       a = a.split(/\s*,\s*/).map((k) => (options.has(k) ? `${k}. ${options.get(k)}` : k)).join('; ');
     }
-    if (items.length < 60) items.push({ q: clip(heading, 300), a: clip(a, 400), line: i + 1 });
+    if (items.length < 60) items.push({ n, who, q: clip(heading, 300), options: [...options].slice(0, 12).map(([key, text]) => ({ key, text: clip(text, 200) })), see, a: clip(a, 400), line: i + 1 });
     heading = '';
   });
   return { total, open, firstOpenLine, items };
+}
+
+/**
+ * The question numbers in a text such as "Q1-Q11", "Q2 and Q5" or "Q1: which option". The AI often records only
+ * this much in the audit trail; the wording is in the questions file.
+ */
+export function questionNumbers(text: string): number[] | undefined {
+  const labelled = /^Q\s*(\d{1,3})\s*[:.]\s+\S/i.exec(text.trim());
+  if (labelled) return [Number(labelled[1])];
+  if (!/^Q(?:uestions?|s)?\s*\d{1,3}(?:\s*(?:-|–|—|,|&|to|and|,\s*and)\s*Q?\s*\d{1,3})*\.?$/i.test(text.trim())) return undefined;
+  const found = new Set<number>();
+  for (const m of text.matchAll(/(\d+)(?:\s*(?:-|–|—|to)\s*Q?\s*(\d+))?/gi)) {
+    for (let n = Number(m[1]); n <= Number(m[2] ?? m[1]) && found.size < 100; n++) found.add(n);
+  }
+  return [...found];
+}
+
+/** Splits "Q1: B. Many; Q2: A, B" into the answer given to each question. */
+export function answersByNumber(text: string): Map<number, string> {
+  const out = new Map<number, string>();
+  for (const part of text.split(/[;\n]\s*(?=Q\s*\d+\s*[:.=])/i)) {
+    const m = /^\s*Q\s*(\d+)\s*[:.=]\s*([\s\S]+?)\s*$/i.exec(part);
+    if (m) out.set(Number(m[1]), m[2]);
+  }
+  return out;
+}
+
+/** An answer in words: option letters are replaced by what they stand for. */
+export function answerInWords(answer: string, options: QuestionItem['options']): string {
+  const m = /^([A-Z](?:\s*(?:,|&|and)\s*[A-Z])*)(?:[.)]\s.*)?$/s.exec(answer.trim());
+  const picked = m?.[1].split(/\s*(?:,|&|and)\s*/).map((k) => options.find((o) => o.key === k)?.text);
+  return picked?.every((p) => p !== undefined) ? picked.join('; ') : answer.trim();
+}
+
+const SEVERITIES = ['critical', 'major', 'minor'];
+const severityRank = (s: string) => (SEVERITIES.indexOf(s.toLowerCase()) + SEVERITIES.length + 1) % (SEVERITIES.length + 1);
+
+/** What a reviewer still wants looked at. AI-DLC keeps every point in one table and calls the open ones New or Unresolved. */
+export function openFindings(text: string): Finding[] {
+  const from = text.search(/^### Findings\s*$/m);
+  if (from < 0) return [];
+  const section = text.slice(from).split(/\n#{1,3} /)[0];
+  const rows = section
+    .split(/\r?\n/)
+    .filter((l) => /^\s*\|/.test(l))
+    .map((l) => l.trim().replace(/^\||\|$/g, '').split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, '|')));
+  const head = rows[0]?.map((c) => c.toLowerCase()) ?? [];
+  const [id, severity, finding, status] = ['id', 'severity', 'finding', 'status'].map((h) => head.indexOf(h));
+  if (id < 0 || finding < 0 || status < 0) return [];
+  return rows
+    .slice(1)
+    .filter((r) => /^(new|unresolved)$/i.test(r[status] ?? ''))
+    .map((r) => ({ id: r[id], severity: r[severity] ?? '', text: clip(/^.+?[.!?](?=\s+[A-Z"“]|$)/.exec(r[finding])?.[0] ?? r[finding], 200) }))
+    .sort((a, b) => severityRank(a.severity) - severityRank(b.severity));
 }

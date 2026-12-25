@@ -82,6 +82,15 @@ it('reads a project stage graph and honours disabled stages', () => {
 });
 
 describe('a whole project', () => {
+  it("reads a reviewer's open points from the review file", async () => {
+    const it_ = (await loadSnapshot(root, { now: DEMO_NOW })).intent!;
+    const reviews = it_.stages.find((s) => s.slug === 'domain-design')!.artifacts.filter((a) => a.kind === 'review');
+    expect(reviews.map((a) => [a.name, a.findings?.map((f) => f.text)])).toEqual([
+      ['review-01.md', ['Ownership of supplier records is unclear.']],
+      ['review-02.md', []],
+    ]);
+  });
+
   it('builds the live picture', async () => {
     const snap = await loadSnapshot(root, { now: DEMO_NOW });
     expect(snap.state).toBe('ready');

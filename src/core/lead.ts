@@ -1,4 +1,4 @@
-import type { AttentionItem, IntentView, StageView } from './types';
+import type { Artifact, AttentionItem, IntentView, StageView } from './types';
 
 /**
  * Splits what needs attention into the one thing to put front and centre, and everything else.
@@ -16,6 +16,13 @@ export function splitAttention(it: IntentView): { lead?: AttentionItem; rest: At
       all.find((a) => a.kind === 'revising' && a.stage === it.currentStage);
   }
   return { lead, rest: all.filter((a) => a !== lead) };
+}
+
+/** The document to open first: the one marked for review, else the overview, else the first output. */
+export function firstToRead(files: Artifact[], unit?: string): Artifact | undefined {
+  const list = files.filter((a) => !unit || a.unit === unit);
+  const outs = list.filter((a) => a.kind === 'output');
+  return list.find((a) => a.kind === 'key') ?? outs.find((a) => /^(architecture|overview|summary|README)\b/i.test(a.name)) ?? outs[0];
 }
 
 /** A running clock: minutes and seconds in the first hour, coarser after that. */

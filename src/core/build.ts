@@ -1,15 +1,18 @@
 import { quietSpells, type Sign, withoutQuiet } from './activity';
 import { agentLabel, phaseName, PHASES, titleFromSlug } from './catalog';
+import { firstToRead } from './lead';
 import type { AuditEvent, ParsedState } from './parse';
-import { parseTime } from './parse';
+import { answerInWords, answersByNumber, parseTime, questionNumbers } from './parse';
 import type {
   Artifact,
   ArtifactKind,
   AttentionItem,
   Diagram,
+  Finding,
   FeedItem,
   IntentView,
   PhaseView,
+  QuestionItem,
   Segment,
   StageDef,
   StageView,
@@ -24,8 +27,9 @@ export interface RawFile {
   rel: string;
   mtime: number;
   size: number;
-  questions?: { total: number; open: number; firstOpenLine?: number; items: { q: string; a: string; line: number }[] };
+  questions?: { total: number; open: number; firstOpenLine?: number; items: QuestionItem[] };
   diagrams?: Diagram[];
+  findings?: Finding[];
   /** Set for files that live outside the record (the shared code knowledge base). */
   stage?: string;
 }
@@ -68,6 +72,7 @@ function classify(file: RawFile, defs: Map<string, StageDef>): Artifact | null {
     size: file.size,
     questions: file.questions,
     diagrams: file.diagrams,
+    findings: file.findings,
   });
 
   if (file.stage) return make('output', file.stage);
@@ -182,6 +187,13 @@ export function buildIntent(raw: RawIntent, catalog: StageDef[], now: number): I
     for (const [k, g] of gates) if (g.unit === unit) gates.delete(k);
   };
   const feed: FeedItem[] = [];
+  /** The questions meant, when the trail records only their numbers ("Q1-Q11") and the wording is in a file. */
+  const named = (text: string, stage?: string, unit?: string) => {
+    const numbers = questionNumbers(text);
+    const file = numbers && stage ? raw.files.find((q) => q.questions && [stage, unit].every((x) => !x || q.rec.split('/').includes(x))) : undefined;
+    const items = file?.questions?.items.filter((i) => i.q && i.n !== undefined && numbers!.includes(i.n)) ?? [];
+    return items.length ? { path: file!.path, items } : undefined;
+  };
   const stageName = (slug?: string) => (slug ? (defs.get(slug)?.name ?? titleFromSlug(slug)) : '');
 
   for (const e of events) {
@@ -304,6 +316,14 @@ export function buildIntent(raw: RawIntent, catalog: StageDef[], now: number): I
         if (hit) asks.delete(hit[0]);
         if (stage) open(t(stage), 'work', e.at);
         const answer = x['Details'] || x['Person Reply'];
+        const meant = hit && named(hit[1].text, stage, unit);
+        if (meant && answer) {
+          const each = answersByNumber(answer);
+          const given = (i: QuestionItem) => each.get(i.n!) ?? (meant.items.length === 1 ? answer : undefined);
+          const known = meant.items.filter(given);
+          for (const i of known) push({ kind: 'decision', title: i.q, detail: short(answerInWords(given(i)!, i.options), 600), who, options: i.options.length ? i.options.map((o) => o.text) : undefined });
+          if (known.length) break;
+        }
         push({
           kind: hit && hit[1].options.length ? 'decision' : 'question',
           title: hit ? hit[1].text : 'Answer recorded',
@@ -370,6 +390,9 @@ export function buildIntent(raw: RawIntent, catalog: StageDef[], now: number): I
     } else if (a.kind === 'check') loose.push(a);
   }
   for (const list of byStage.values()) {
+    // A document that a question sends people to is one to read, even if the framework doesn't list it.
+    const pointedTo = new Set(list.flatMap((a) => a.questions?.items.map((i) => i.see) ?? []));
+    for (const a of list) if (a.kind === 'other' && pointedTo.has(a.name)) a.kind = 'output';
     list.sort((a, b) => KIND_ORDER[a.kind] - KIND_ORDER[b.kind] || (a.unit ?? '').localeCompare(b.unit ?? '') || a.name.localeCompare(b.name));
   }
 
@@ -442,14 +465,7 @@ export function buildIntent(raw: RawIntent, catalog: StageDef[], now: number): I
       stage: parked.stage,
     });
   }
-  const bestFile = (s?: StageView, unit?: string) => {
-    const list = (s?.artifacts ?? []).filter((a) => !unit || a.unit === unit);
-    const key = list.find((a) => a.kind === 'key');
-    if (key) return key;
-    // No single review document: prefer the overview-style output over whichever sorts first.
-    const outs = list.filter((a) => a.kind === 'output');
-    return outs.find((a) => /^(architecture|overview|summary|README)\b/i.test(a.name)) ?? outs[0];
-  };
+  const bestFile = (s?: StageView, unit?: string) => firstToRead(s?.artifacts ?? [], unit);
   const seenGate = new Set<string>();
   for (const s of stages) {
     if (s.status === 'awaiting') {
@@ -478,6 +494,7 @@ export function buildIntent(raw: RawIntent, catalog: StageDef[], now: number): I
       path: bestFile(s, g.unit)?.path,
     });
   }
+  const beingAsked = new Map<string, number>();
   for (const q of asks.values()) {
     const s = stages.find((st) => st.slug === q.stage);
     if (s && (s.status === 'done' || s.status === 'skipped' || s.status === 'awaiting')) continue;
@@ -492,7 +509,23 @@ export function buildIntent(raw: RawIntent, catalog: StageDef[], now: number): I
         path: bestFile(s, q.unit)?.path,
       });
     } else {
-      attention.push({ kind: 'ask', title: q.text, detail: s ? `The AI is asking, in ${s.name}. Answer in the AI chat.` : 'The AI is asking. Answer in the AI chat.', points: q.options, stage: q.stage, unit: q.unit, since: q.at });
+const meant = named(q.text, q.stage, q.unit);
+      const open = meant?.items.filter((i) => !i.a) ?? [];
+      const one = open.length === 1 ? open[0] : undefined;
+      if (meant) beingAsked.set(meant.path, open.length);
+      const doc = one?.see ? s?.artifacts.find((a) => a.name === one.see) : undefined;
+      attention.push({
+        kind: 'ask',
+        title: one ? one.q : open.length ? `${open.length} questions to answer` : q.text,
+        detail: s ? `The AI is asking, in ${s.name}. Answer in the AI chat.` : 'The AI is asking. Answer in the AI chat.',
+        points: one ? one.options.map((o) => o.text) : open.length ? undefined : q.options,
+        questions: open.length > 1 ? open : undefined,
+        stage: q.stage,
+        unit: q.unit,
+        since: q.at,
+        path: doc?.path ?? (open.length ? meant!.path : undefined),
+        line: doc ? undefined : open[0]?.line,
+      });
     }
   }
   for (const s of stages) {
@@ -501,7 +534,8 @@ export function buildIntent(raw: RawIntent, catalog: StageDef[], now: number): I
     }
     if (s.status === 'done' || s.status === 'skipped' || s.status === 'excluded') continue;
     for (const a of s.artifacts) {
-      if (a.questions?.open) {
+      // Questions the AI is asking right now have been listed above.
+      if (a.questions && a.questions.open > (beingAsked.get(a.path) ?? 0)) {
         attention.push({
           kind: 'questions',
           title: `${a.questions.open} unanswered question${a.questions.open === 1 ? '' : 's'} in ${s.name}`,
@@ -515,7 +549,20 @@ export function buildIntent(raw: RawIntent, catalog: StageDef[], now: number): I
       }
     }
     if (s.review?.verdict === 'NOT-READY' && s.status !== 'revising') {
-      attention.push({ kind: 'review', title: `${s.review.reviewer || 'Reviewer'} says ${s.name} is not ready`, stage: s.slug, since: s.review.at });
+      const latest = new Map<string | undefined, Artifact>();
+      for (const a of s.artifacts) if (a.kind === 'review' && a.name.localeCompare(latest.get(a.unit)?.name ?? '', undefined, { numeric: true }) > 0) latest.set(a.unit, a);
+      const doubts = [...latest.values()].filter((a) => a.findings?.length);
+      const open = doubts.flatMap((a) => a.findings!);
+      const counts = [...new Set(open.map((f) => f.severity.toLowerCase()))].map((v) => `${open.filter((f) => f.severity.toLowerCase() === v).length} ${v}`);
+      attention.push({
+        kind: 'review',
+        title: `${s.review.reviewer || 'Reviewer'} says ${s.name} is not ready`,
+        detail: open.length ? `${open.length} point${open.length === 1 ? '' : 's'} still open: ${counts.join(', ')}` : undefined,
+        points: open.length ? open.map((f) => f.text) : undefined,
+        stage: s.slug,
+        since: s.review.at,
+        path: doubts[0]?.path,
+      });
     }
   }
 
@@ -541,7 +588,8 @@ export function buildIntent(raw: RawIntent, catalog: StageDef[], now: number): I
     dirName: raw.dirName,
     label: titleFromSlug(displaySlug(raw.dirName)),
     request: raw.request,
-    scope: f('Scope') ?? raw.registryScope,
+    // A plan tailored to the work has its own name; the scope is then only the ready-made plan it started from.
+    scope: f('Plan') ?? f('Scope') ?? raw.registryScope,
     status,
     active: raw.active,
     done,
@@ -554,7 +602,6 @@ export function buildIntent(raw: RawIntent, catalog: StageDef[], now: number): I
     statePath: raw.statePath,
     project: f('Project'),
     projectType: f('Project Type'),
-    plan: f('Plan'),
     depth: f('Depth'),
     testStrategy: f('Test Strategy'),
     startedAt: parseTime(f('Start Date')) ?? events.find((e) => e.event === 'WORKFLOW_STARTED')?.at,

@@ -223,7 +223,7 @@ class Lens implements vscode.Disposable {
   private announce() {
     const it = this.snap.intent;
     const wants = (a: { kind: string }) => a.kind === 'approval' || a.kind === 'ask';
-    const keyOf = (a: { kind: string; stage?: string; unit?: string; title: string }) => `${it!.dirName}|${a.kind}|${a.stage}|${a.unit ?? ''}|${a.kind === 'ask' ? a.title : ''}`;
+    const keyOf = (a: { kind: string; stage?: string; unit?: string; since?: number }) => `${it!.dirName}|${a.kind}|${a.stage}|${a.unit ?? ''}|${a.kind === 'ask' ? a.since : ''}`;
     const gates = new Set((it?.attention ?? []).filter(wants).map(keyOf));
     const before = this.gatesFor === it?.dirName ? this.seenGates : undefined;
     this.seenGates = gates;

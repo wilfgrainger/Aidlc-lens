@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.0
+
+Checked against a second real AI-DLC workflow, taken through the design stages to an agreed target architecture, and corrected to match.
+
+- **One question at a time.** When the AI asks a batch, presenter mode steps through them with the arrow keys, showing who each is for and its numbered choices. Before this, a batch showed only as "Q1-Q11".
+- **The reviewer's doubts, at the moment you approve.** Now and presenter mode list the points the AI reviewer left open, worst first.
+- **Decisions read like minutes.** Each answer in a batch is logged on its own, in words.
+- The document a question points to, such as the comparison of options, is offered to read instead of being filed under supporting files.
+- Outputs opens the architecture or overview document first, not simply the first in the list.
+- Tailored plans show their own name rather than the ready-made plan they started from.
+- The picture on Now is larger, and long requests no longer push everything down.
+
 ## 0.5.0
 
 - **Honest time.** Lens no longer counts idle time as AI work. When the AI's session has ended, or nothing has been recorded for 30 minutes, it says so on every screen and leaves that time out. Before this, a project left untouched for 40 days showed "AI working 40d".

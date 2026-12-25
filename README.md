@@ -5,7 +5,7 @@ A live, strictly read-only window onto an [AI-DLC](https://github.com/awslabs/ai
 AI-DLC runs in your AI chat. Lens sits beside it and answers five questions at a glance:
 
 - **What is happening now?** The current stage, in plain English, and which agent is working.
-- **What needs me?** Approvals that are waiting (and for how long), the questions the AI is asking, and work that was sent back.
+- **What needs me?** Approvals that are waiting (and for how long), what the AI reviewer still doubts, the questions the AI is asking, and work that was sent back.
 - **What has been written?** Every output, with the one to read first marked.
 - **What does it look like?** The diagrams the AI has drawn, big enough for a room, and what has changed in them.
 - **What did we decide?** Every answer, choice, approval and rejection, in order, with a search across everything.
@@ -14,7 +14,7 @@ AI-DLC runs in your AI chat. Lens sits beside it and answers five questions at a
 
 ![A target architecture diagram, with what changed since the last review highlighted](docs/diagrams.png)
 
-*The first picture is a real AI-DLC run on a sample app. The others use the built-in demo data.*
+*The first picture is a real AI-DLC run, defining the target architecture for a sample app. The others use the built-in demo data.*
 
 Lens is an independent project. It is not made or endorsed by AWS.
 
@@ -47,7 +47,7 @@ No AI-DLC project to hand? Run **AI-DLC Lens: Show Demo Data** from the Command 
 | **Dashboard: Outputs** | Every document, searchable, with a preview beside the list and diagrams drawn in it |
 | **Search** (press **/**) | Finds text in every document, decision and stage, and takes you to the line |
 | **Dashboard: Guide** | AI-DLC explained in plain English, for people new to it |
-| **Presenter mode** | One full screen for the room: what is happening, the question and its options, how long it has been waiting, and the architecture. **D** enlarges the diagram |
+| **Presenter mode** | One full screen for the room: what is happening, the question and its options, the reviewer's open points, how long it has been waiting, and the architecture. **←** and **→** step through a batch of questions. **D** enlarges the diagram |
 
 | Journey | Timeline |
 |---|---|
