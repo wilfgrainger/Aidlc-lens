@@ -2,20 +2,27 @@
 
 A live, strictly read-only window onto an [AI-DLC](https://github.com/awslabs/aidlc-workflows) workflow, inside VS Code.
 
-AI-DLC runs in your AI chat. Lens sits beside it and answers four questions at a glance:
+AI-DLC runs in your AI chat. Lens sits beside it and answers five questions at a glance:
 
 - **What is happening now?** The current stage, in plain English, and which agent is working.
 - **What needs me?** Approvals that are waiting (and for how long), the questions the AI is asking, and work that was sent back.
 - **What has been written?** Every output, with the one to read first marked.
+- **What does it look like?** The diagrams the AI has drawn, big enough for a room, and what has changed in them.
 - **What did we decide?** Every answer, choice, approval and rejection, in order.
 
 ![AI-DLC Lens in VS Code](docs/in-vscode.png)
+
+![A target architecture diagram, with what changed since the last review highlighted](docs/diagrams.png)
+
+*The first picture is a real AI-DLC run on a sample app. The others use the built-in demo data.*
 
 Lens is an independent project. It is not made or endorsed by AWS.
 
 ## Install
 
-Download the `.vsix` from the [latest CI run](https://github.com/wilfgrainger/Aidlc-lens/actions) or build it yourself (see below). Then in VS Code run **Extensions: Install from VSIX…** from the Command Palette.
+Build the `.vsix` yourself (see below), or download it from the [latest CI run](https://github.com/wilfgrainger/Aidlc-lens/actions) (GitHub sign-in needed, and CI downloads expire). Then in VS Code run **Extensions: Install from VSIX…** from the Command Palette.
+
+Needs VS Code 1.85 or later.
 
 ## Using it
 
@@ -33,12 +40,13 @@ No AI-DLC project to hand? Run **AI-DLC Lens: Show Demo Data** from the Command 
 | **Sidebar: Stages / Outputs / Intents / Setup** | Native lists. Click any file to open it |
 | **Status bar** | The current stage. Turns amber when an approval is waiting; click to open the output |
 | **Dashboard: Now** | The big picture on one screen |
+| **Dashboard: Diagrams** | Every diagram the AI has written, drawn. Zoom, trace what connects to what, and compare with the version last reviewed |
 | **Dashboard: Journey** | Every stage in every phase. Click a stage for its outputs, timings and history |
-| **Dashboard: Timeline** | Time the AI spent working against time spent waiting on people |
+| **Dashboard: Timeline** | Time the AI spent working against time spent waiting on people, on a clock axis, with the longest wait |
 | **Dashboard: Decisions** | The decision log. **Copy as Markdown** puts it on your clipboard for meeting notes |
-| **Dashboard: Outputs** | Every document, searchable, with a preview beside the list |
+| **Dashboard: Outputs** | Every document, searchable, with a preview beside the list and diagrams drawn in it |
 | **Dashboard: Guide** | AI-DLC explained in plain English, for people new to it |
-| **Presenter mode** | One full screen for the room: what is happening, the question and its options, and how long it has been waiting |
+| **Presenter mode** | One full screen for the room: what is happening, the question and its options, how long it has been waiting, and the architecture. **D** enlarges the diagram |
 
 | Journey | Timeline |
 |---|---|
@@ -50,6 +58,15 @@ No AI-DLC project to hand? Run **AI-DLC Lens: Show Demo Data** from the Command 
 
 A notification appears when a stage starts waiting for approval. Turn it off with `aidlcLens.notifyOnApproval`.
 
+## Diagrams
+
+AI-DLC writes its architecture and design diagrams as Mermaid text inside Markdown. Lens draws them.
+
+- Click a diagram to fill the screen. Drag to pan, scroll or pinch to zoom, and click a box to trace its connections.
+- When a diagram changes after a stage has stopped for review, **Before / Now** shows what was added and removed. This is remembered until VS Code reloads.
+- If a diagram has a small punctuation slip, Lens tidies it on screen so it can be drawn, and says so. The file is not changed. If it cannot be drawn, you see why, and the source.
+- Diagrams are drawn on your computer by the bundled [Mermaid](https://mermaid.js.org) library. Lens makes no network requests. Licences are in `dist/THIRD-PARTY-NOTICES.txt` inside the extension.
+
 ## Read-only, and what that means
 
 Lens only reads the files AI-DLC keeps under `aidlc/`. It never creates, edits or deletes anything in your workspace, and it never runs the framework for you. You approve, reject and switch intents in the AI chat, as usual.
@@ -60,6 +77,7 @@ Lens only reads the files AI-DLC keeps under `aidlc/`. It never creates, edits o
 
 ## Good to know
 
+- Lens reads the `aidlc/spaces/…` records that AI-DLC 2.x writes. It does not read an `aidlc-docs/` folder.
 - Timings and the decision log come from the audit trail (`aidlc/spaces/<space>/intents/<intent>/audit/`). Times are elapsed and include any time the session sat idle.
 - The stage list is read from the project's own `stage-graph.json`, so plugins and custom plans show correctly. If that file is missing, Lens falls back to a built-in list for AI-DLC 2.12.
 - Works with any AI-DLC harness that keeps the standard `aidlc/` records (Claude Code, Kiro, Codex, Cursor, Copilot, opencode). Tested against a real AI-DLC 2.12 workflow in Claude Code; the other harnesses share the same record format but have not been tried.

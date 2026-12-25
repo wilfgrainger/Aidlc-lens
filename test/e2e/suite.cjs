@@ -71,6 +71,17 @@ exports.run = async () => {
   assert.strictEqual(fingerprint(root), before, 'the workspace is byte-for-byte untouched');
   log('left every file in the workspace untouched');
 
+  // Act as the framework reworking a diagram: Lens keeps the version people last saw, to compare against.
+  const components = () => api.snapshot().intent.stages.find((s) => s.slug === 'domain-design').artifacts.find((a) => a.name === 'components.md');
+  assert.deepStrictEqual(components().diagrams.map((d) => d.title), ['Target state', 'Placing an order']);
+  assert.strictEqual(components().diagrams[0].previous, undefined);
+  const doc = fs.readFileSync(components().path, 'utf8');
+  fs.writeFileSync(components().path, doc.replace('Orders -->|order events| Reporting[Reporting service]', 'Orders -->|order events| Bus[Event bus]'));
+  await until(() => components().diagrams[0].previous !== undefined, 'the changed diagram to be noticed');
+  assert.match(components().diagrams[0].previous, /Reporting service/);
+  assert.match(components().diagrams[0].source, /Event bus/);
+  log('reads diagrams, and keeps the earlier version when one changes');
+
   // Now act as the framework: approve the gate by editing the state file, and expect a live update.
   const statePath = it.statePath;
   const text = fs.readFileSync(statePath, 'utf8');

@@ -3,6 +3,7 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { decisionsMarkdown } from './core/build';
 import { phaseName } from './core/catalog';
+import { DiagramMemory } from './core/diagrams';
 import { loadSnapshot } from './core/scan';
 import type { Artifact, IntentSummary, Snapshot, StageStatus, StageView } from './core/types';
 import demoFiles from './demo-files.json';
@@ -62,6 +63,7 @@ class Lens implements vscode.Disposable {
   private side?: vscode.WebviewView;
   private seenGates?: Set<string>;
   private gatesFor?: string;
+  private readonly memory = new DiagramMemory();
   private readonly log = vscode.window.createOutputChannel('AI-DLC Lens');
   private readonly status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
   private readonly changed = new vscode.EventEmitter<void>();
@@ -147,6 +149,7 @@ class Lens implements vscode.Disposable {
       if (this.demo) this.snap = demoData as unknown as Snapshot;
       else if (!this.root) this.snap = EMPTY;
       else this.snap = await loadSnapshot(this.root, { viewIntent: this.ctx.workspaceState.get<string>(this.viewKey) });
+      if (!this.demo) this.memory.apply(this.snap.intent);
     } catch (err) {
       this.log.appendLine(`${new Date().toISOString()} Could not read the workspace: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`);
     } finally {
@@ -287,12 +290,12 @@ class Lens implements vscode.Disposable {
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource}; script-src 'nonce-${nonce}';">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <link rel="stylesheet" href="${asset('ui.css')}"><title>AI-DLC Lens</title></head>
-<body data-mode="${mode}"><div id="app"></div><script nonce="${nonce}" src="${asset('ui.js')}"></script></body></html>`;
+<body data-mode="${mode}" data-mermaid="${asset('mermaid.js')}"><div id="app"></div><script nonce="${nonce}" src="${asset('ui.js')}"></script></body></html>`;
   }
 
   private wire(webview: vscode.Webview, mode: 'sidebar' | 'dashboard', pending?: () => unknown) {
     webview.options = { enableScripts: true, localResourceRoots: [vscode.Uri.joinPath(this.ctx.extensionUri, 'dist')] };
-    webview.onDidReceiveMessage((m: { type?: string; path?: string; line?: number; id?: string; intent?: string; stage?: string }) => {
+    webview.onDidReceiveMessage((m: { type?: string; text?: string; path?: string; line?: number; id?: string; intent?: string; stage?: string }) => {
       switch (m?.type) {
         case 'ready': {
           this.post(webview, mode);
@@ -308,6 +311,9 @@ class Lens implements vscode.Disposable {
           if (typeof file === 'string') void this.preview(file).then((p) => webview.postMessage({ type: 'preview', path: file, ...p }));
           break;
         }
+        case 'copy':
+          if (typeof m.text === 'string') void vscode.env.clipboard.writeText(m.text.slice(0, 100_000)).then(() => vscode.window.setStatusBarMessage('Diagram source copied', 3000));
+          break;
         case 'command':
           if (typeof m.id === 'string' && OWN_COMMANDS.has(m.id)) void vscode.commands.executeCommand(m.id);
           break;
@@ -405,10 +411,13 @@ class Tree implements vscode.TreeDataProvider<Node> {
         const kids = s.artifacts.some((a) => a.kind !== 'notes' && a.kind !== 'other');
         const item = new vscode.TreeItem(s.name, kids ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.None);
         item.id = `stage:${it!.dirName}:${s.slug}`;
-        const [icon, color] = STATUS_ICON[s.status];
+        // A stage can be "in progress" in the state file while nothing is running: say which.
+        const current = s.slug === it!.currentStage && (s.status === 'active' || s.status === 'revising');
+        const held = !current ? '' : it!.status === 'parked' ? 'parked' : it!.attention.some((a) => a.kind === 'ask' && a.stage === s.slug) ? 'waiting for your answer' : '';
+        const [icon, color] = held === 'parked' ? (['debug-pause', 'descriptionForeground'] as const) : held ? STATUS_ICON.awaiting : STATUS_ICON[s.status];
         item.iconPath = themeIcon(icon, color);
         const waiting = s.status === 'awaiting' && s.waitingSince ? `waiting ${dur(Math.max(0, snap.now - s.waitingSince))}` : '';
-        item.description = [waiting || (s.status === 'active' || s.status === 'revising' ? STATUS_WORD[s.status].toLowerCase() : ''), s.status !== 'pending' && s.status !== 'skipped' ? s.agent : '', s.openQuestions ? `${s.openQuestions} unanswered` : ''].filter(Boolean).join(' · ');
+        item.description = [held || waiting || (s.status === 'active' || s.status === 'revising' ? STATUS_WORD[s.status].toLowerCase() : ''), s.status !== 'pending' && s.status !== 'skipped' ? s.agent : '', s.openQuestions ? `${s.openQuestions} unanswered` : ''].filter(Boolean).join(' · ');
         const tip = new vscode.MarkdownString(`**${s.name}**${s.number ? ` (stage ${s.number})` : ''}\n\n${s.plain ?? ''}\n\n${STATUS_WORD[s.status]}`);
         if (s.workMs + s.waitMs > 0) tip.appendMarkdown(`\n\nAI working ${dur(s.workMs)}, waiting on people ${dur(s.waitMs)}`);
         item.tooltip = tip;
@@ -434,9 +443,9 @@ class Tree implements vscode.TreeDataProvider<Node> {
         const item = new vscode.TreeItem(i.label);
         item.id = `intent:${i.dirName}`;
         const viewing = it?.dirName === i.dirName;
-        item.description = [i.active ? 'active' : '', i.scope, `${i.done}/${i.planned}`, i.status].filter(Boolean).join(' · ');
+        item.description = `${i.waiting ? 'waiting' : i.status} · ${i.done}/${i.planned}`;
         item.iconPath = i.waiting ? themeIcon('bell-dot', 'charts.yellow') : i.status === 'complete' ? themeIcon('pass-filled', 'charts.green') : i.status === 'parked' ? themeIcon('debug-pause') : i.status === 'archived' ? themeIcon('archive') : themeIcon(viewing ? 'eye' : 'circle-large-outline', i.active ? 'charts.blue' : undefined);
-        item.tooltip = new vscode.MarkdownString(`**${i.label}**${viewing ? ' (showing)' : ''}\n\n${i.request ?? ''}\n\n\`${i.dirName}\``);
+        item.tooltip = new vscode.MarkdownString(`**${i.label}**${i.active ? ' (active)' : ''}${viewing ? ' (showing)' : ''}${i.scope ? `\n\nPlan: ${i.scope}` : ''}\n\n${i.request ?? ''}\n\n\`${i.dirName}\``);
         item.command = { command: 'aidlcLens.viewIntent', title: 'View', arguments: [i.dirName] };
         return item;
       }
@@ -495,7 +504,7 @@ export async function activate(ctx: vscode.ExtensionContext) {
   });
   reg('aidlcLens.pickIntent', async () => {
     const pick = await vscode.window.showQuickPick(
-      lens.snap.intents.map((i) => ({ label: i.label, description: [i.active ? 'active' : '', i.scope, i.status].filter(Boolean).join(' · '), detail: i.request, dirName: i.dirName })),
+      lens.snap.intents.map((i) => ({ label: i.label, description: [i.active ? 'active' : '', i.scope, i.waiting ? 'waiting for you' : i.status].filter(Boolean).join(' · '), detail: i.request, dirName: i.dirName })),
       { placeHolder: 'Choose an intent to view. This does not change which one the framework is working on.' },
     );
     if (pick) await lens.viewIntent(pick.dirName);

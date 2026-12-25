@@ -2,7 +2,7 @@
   "name": "aidlc-lens",
   "displayName": "AI-DLC Lens",
   "description": "A live, strictly read-only window onto AI-DLC workflows: what's happening now, what needs you, every output and every decision.",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "publisher": "aidlc-lens",
   "license": "MIT",
   "engines": {
@@ -41,17 +41,18 @@
           "id": "aidlcLens.now",
           "name": "Now",
           "type": "webview",
-          "initialSize": 7
+          "initialSize": 8
         },
         {
           "id": "aidlcLens.stages",
           "name": "Stages",
-          "initialSize": 5
+          "initialSize": 4
         },
         {
           "id": "aidlcLens.outputs",
           "name": "Outputs",
-          "visibility": "collapsed"
+          "visibility": "collapsed",
+          "initialSize": 1
         },
         {
           "id": "aidlcLens.intents",
@@ -61,7 +62,8 @@
         {
           "id": "aidlcLens.health",
           "name": "Setup",
-          "visibility": "collapsed"
+          "visibility": "collapsed",
+          "initialSize": 1
         }
       ]
     },
@@ -103,13 +105,13 @@
       },
       {
         "command": "aidlcLens.pickIntent",
-        "title": "View Another Intent\u2026",
+        "title": "View Another Intent…",
         "category": "AI-DLC Lens",
         "icon": "$(list-selection)"
       },
       {
         "command": "aidlcLens.pickFolder",
-        "title": "Choose Workspace Folder\u2026",
+        "title": "Choose Workspace Folder…",
         "category": "AI-DLC Lens"
       },
       {
@@ -274,6 +276,7 @@
     "@vscode/test-electron": "^3.1.0",
     "@vscode/vsce": "^3.2.0",
     "esbuild": "^0.24.0",
+    "mermaid": "13.0.0",
     "typescript": "^5.6.0",
     "vitest": "^2.1.0"
   },

@@ -1,6 +1,9 @@
+import { isDecision, notChosen } from '../core/build';
 import { agentLabel, PHASES, titleFromSlug } from '../core/catalog';
 import { splitAttention, stopwatch } from '../core/lead';
-import type { Artifact, AttentionItem, FeedItem, IntentView, Snapshot, StageStatus, StageView } from '../core/types';
+import { timeScale } from '../core/timescale';
+import type { Artifact, AttentionItem, Diagram, FeedItem, IntentView, Snapshot, StageStatus, StageView } from '../core/types';
+import { type Changes, changes, drawingOf, listen, mount, mountViewer, slot, zoom } from './draw';
 import { esc, renderMarkdown } from './markdown';
 
 /* The webview: renders one Snapshot. It holds no data of its own and can only ask the extension to open things. */
@@ -8,7 +11,7 @@ import { esc, renderMarkdown } from './markdown';
 declare function acquireVsCodeApi(): { postMessage(m: unknown): void; getState(): unknown; setState(s: unknown): void };
 const vscode = acquireVsCodeApi();
 
-type Tab = 'overview' | 'journey' | 'timeline' | 'decisions' | 'outputs' | 'guide';
+type Tab = 'overview' | 'journey' | 'diagrams' | 'timeline' | 'decisions' | 'outputs' | 'guide';
 interface UiState {
   tab: Tab;
   stage?: string;
@@ -21,6 +24,8 @@ interface UiState {
   file?: string;
   /** Output groups the user has opened or closed by hand. */
   groups: Record<string, boolean>;
+  /** The diagram filling the screen. */
+  viewer?: { path: string; title: string; before: boolean };
 }
 const saved = (vscode.getState() as Partial<UiState> | undefined) ?? {};
 const ui: UiState = { tab: 'overview', presenter: false, filter: 'all', showExcluded: false, showSupporting: false, query: '', groups: {}, ...saved };
@@ -36,6 +41,14 @@ let mode: 'sidebar' | 'dashboard' = document.body.dataset.mode === 'sidebar' ? '
 const root = document.getElementById('app')!;
 /** Below this width there is no room for the preview pane, so outputs open in the editor instead. */
 const wide = window.matchMedia('(min-width: 60.01rem)');
+/** Stages whose status has just changed, so the eye can find them. */
+let flash = new Set<string>();
+let flashUntil = 0;
+const flashing = (slug?: string) => (slug && Date.now() < flashUntil && flash.has(slug) ? ' flash' : '');
+/** Reads out changes of state to screen readers. It sits outside the page that gets rebuilt. */
+const voice = document.body.appendChild(document.createElement('div'));
+voice.className = 'sr';
+voice.setAttribute('aria-live', 'polite');
 
 /* ---------- helpers ---------- */
 
@@ -70,7 +83,7 @@ const ICON: Record<string, string> = {
   chevron: '<svg viewBox="0 0 16 16"><path d="M6 3.5L10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   close: '<svg viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>',
 };
-const icon = (name: string, cls = '') => `<span class="ic ${cls}">${ICON[name] ?? ''}</span>`;
+const icon = (name: string, cls = '') => `<span class="ic ${cls}" aria-hidden="true">${ICON[name] ?? ''}</span>`;
 const statusIcon = (s: StageStatus) => icon(s, `st-${s}`);
 
 const STATUS_WORD: Record<StageStatus, string> = {
@@ -182,7 +195,44 @@ function empty(s: Snapshot): string {
   return `<div class="empty"><h2>No AI-DLC project here</h2><p>Open a folder that has an <code>aidlc/</code> directory, or set AI-DLC up in this one:</p><pre>aidlc config --harness claude</pre>${demo}</div>`;
 }
 
-/* ---------- sidebar ---------- */
+/* ---------- diagrams ---------- */
+
+interface Figure {
+  d: Diagram;
+  a: Artifact;
+  stage?: StageView;
+}
+
+/** Every diagram in the intent: the current stage's first, then the latest stages. */
+function figures(it: IntentView): Figure[] {
+  const order = [...it.stages].reverse().sort((x, y) => Number(y.slug === it.currentStage) - Number(x.slug === it.currentStage));
+  return [
+    ...order.flatMap((stage) => stage.artifacts.flatMap((a) => (a.diagrams ?? []).map((d) => ({ d, a, stage })))),
+    ...it.looseArtifacts.flatMap((a) => (a.diagrams ?? []).map((d) => ({ d, a, stage: undefined }))),
+  ];
+}
+
+const rank = (f: Figure) => (/^(components|architecture)\./i.test(f.a.name) ? 0 : f.a.kind === 'key' ? 1 : 2);
+
+/** The one picture to put up: the architecture of the given stage, else of the latest stage that drew one. */
+function mainFigure(it: IntentView, slug?: string): Figure | undefined {
+  const all = figures(it).filter((f) => readable(f.a));
+  const stage = (all.find((f) => f.stage?.slug === slug) ?? all[0])?.stage;
+  return all.filter((f) => f.stage === stage).sort((x, y) => rank(x) - rank(y))[0];
+}
+
+/** Wide drawings need the full width to stay readable. Known once they have been drawn. */
+const isWide = (f: Figure) => {
+  const d = drawingOf(f.d.source);
+  return !!d?.width && !!d.height && d.width / d.height > 1.8;
+};
+
+function figure(f: Figure, cls = '', caption = true): string {
+  return `<button class="figure ${cls}" ${act('diagram', { path: f.a.path, title: f.d.title })} aria-label="Open diagram: ${esc(f.d.title)}">
+    <span class="frame">${slot(f.d.source)}</span>
+    ${caption ? `<span class="cap"><b>${esc(f.d.title)}</b><span>${esc([f.stage?.name, f.a.name].filter(Boolean).join(' · '))}</span>${f.d.previous ? '<i class="chip warn">Changed</i>' : ''}</span>` : ''}
+  </button>`;
+}
 
 function sidebar(s: Snapshot): string {
   const it = s.intent;
@@ -191,19 +241,19 @@ function sidebar(s: Snapshot): string {
   const h = headline(it, lead);
   return `${banner(s)}
   <section class="side">
-    <button class="side-top st-${h.cls}" ${act('stage', { stage: h.stage?.slug })}>
+    <button class="side-top st-${h.cls}${flashing(h.stage?.slug)}" ${act('stage', { stage: h.stage?.slug })}>
       ${ring(it.done, it.planned, 'sm')}
       <span class="side-title"><span class="eyebrow">${esc(h.word)}</span><b>${esc(h.title)}</b><span class="muted">${esc(it.label)}${it.scope ? ` · ${esc(titleFromSlug(it.scope))}` : ''}</span></span>
     </button>
     ${optionList(lead)}
     ${readButton(lead)}
+    <div class="side-actions">
+      <button class="btn${lead?.path ? '' : ' primary'}" ${act('command', { id: 'aidlcLens.openDashboard' })}>Dashboard</button>
+      <button class="btn" ${act('command', { id: 'aidlcLens.presenter' })}>${icon('screen')} Present</button>
+    </div>
     ${rest.length ? `<h3>${lead ? 'Also' : 'Needs you'}</h3>${rest.map(attentionCard).join('')}` : ''}
     <p class="side-plain">${esc(h.plain ?? h.sub)}</p>
     ${phaseRibbon(it)}
-    <div class="side-actions">
-      <button class="btn${lead?.path ? '' : ' primary'}" ${act('command', { id: 'aidlcLens.openDashboard' })}>Open dashboard</button>
-      <button class="btn" ${act('command', { id: 'aidlcLens.presenter' })}>${icon('screen')} Present</button>
-    </div>
   </section>`;
 }
 
@@ -216,11 +266,12 @@ function upNext(it: IntentView, n: number): StageView[] {
 function overview(it: IntentView): string {
   const { lead, rest } = splitAttention(it);
   const h = headline(it, lead);
+  const fig = mainFigure(it, h.stage?.slug);
   const next = upNext(it, 3);
-  const recent = [...it.feed].reverse().slice(0, 5);
+  const recent = it.feed.filter(isDecision).reverse().slice(0, 5);
   const count = (n: number, one: string, many: string, tab: Tab, filter?: string) => `<button class="count" ${act('tab', { tab, filter })}><b>${n}</b><span>${n === 1 ? one : many}</span></button>`;
   return `<div class="grid2">
-    <section class="card hero st-${h.cls}">
+    <div class="col"><section class="card hero st-${h.cls}${flashing(h.stage?.slug)}">
       <div class="hero-main">
         <span class="eyebrow">${statusIcon(h.cls as StageStatus)} ${esc(h.word)}</span>
         <h1${h.title.length > 60 ? ' class="long"' : ''}>${esc(h.title)}</h1>
@@ -236,6 +287,7 @@ function overview(it: IntentView): string {
       </div>
       ${timer(h.since, h.sinceLabel)}
     </section>
+    ${fig ? `<section class="card picture"><h3>The picture <button class="link" ${act('tab', { tab: 'diagrams' })}>All ${figures(it).length}</button></h3>${figure(fig)}</section>` : ''}</div>
     <section class="card">
       ${rest.length ? `<h3>${lead ? 'Also needs a look' : 'Needs a look'}</h3><div class="needs">${rest.map(attentionCard).join('')}</div>` : ''}
       <h3>Up next</h3>${
@@ -246,7 +298,7 @@ function overview(it: IntentView): string {
   </div>
   ${phaseRibbon(it)}
   <div class="grid2">
-    <section class="card"><h3>Latest</h3>${recent.length ? `<div class="feed compact">${recent.map(feedRow).join('')}</div>` : '<p class="muted">Nothing recorded yet.</p>'}</section>
+    <section class="card"><h3>Latest decisions <button class="link" ${act('tab', { tab: 'decisions', filter: 'everything' })}>Everything</button></h3>${recent.length ? `<div class="feed compact">${recent.map(feedRow).join('')}</div>` : '<p class="muted">Nothing decided yet.</p>'}</section>
     <section class="card"><h3>Where the time went</h3>
       ${split(it)}
       <div class="counts">
@@ -276,18 +328,21 @@ function presenter(s: Snapshot, it: IntentView): string {
   const open = lead?.kind === 'ask' ? undefined : rest.find((a) => a.kind === 'questions' && a.points?.length);
   const more = open ? (stageOf(it, open.stage)?.artifacts.find((a) => a.path === open.path)?.questions?.open ?? 0) - open.points!.length : 0;
   const next = upNext(it, 1)[0];
-  const last = [...it.feed].reverse().find((x) => ['question', 'decision', 'approved', 'rejected'].includes(x.kind));
-  return `<div class="show st-${h.cls}">
+  const last = [...it.feed].reverse().find(isDecision);
+  const fig = mainFigure(it, h.stage?.slug ?? it.currentStage);
+  const stacked = !!fig && isWide(fig);
+  return `<div class="show st-${h.cls}${stacked ? ' stacked' : ''}">
     ${banner(s)}
     <header class="show-top"><span><b>${esc(it.label)}</b> <span class="muted">${esc(s.rootName)}</span></span>
       <span class="show-tools"><span class="muted">${it.done} of ${it.planned} stages</span><button class="btn" ${act('presenter')} title="Esc">Exit presenter</button></span></header>
-    <main class="show-main">
-      <div class="show-state"><span class="show-word">${statusIcon(h.cls as StageStatus)} ${esc(h.word)}</span>${timer(h.since, h.sinceLabel)}</div>
+    <div class="show-body${fig ? ' with-figure' : ''}"><main class="show-main">
+      <div class="show-state${flashing(h.stage?.slug)}"><span class="show-word">${statusIcon(h.cls as StageStatus)} ${esc(h.word)}</span>${timer(h.since, h.sinceLabel)}</div>
       <h1${h.title.length > 60 ? ' class="long"' : ''}>${esc(h.title)}</h1>
       ${optionList(lead) || (h.plain ? `<p class="show-plain">${esc(h.plain)}</p>` : '')}
       ${open ? `<div class="show-open"><span class="eyebrow">Still to answer${more > 0 ? ` · ${more} more in the file` : ''}</span><ul class="options">${open.points!.map((p) => `<li>${esc(p)}</li>`).join('')}</ul></div>` : ''}
       ${readButton(lead)}
     </main>
+    ${fig ? `<aside class="show-figure">${figure(fig, 'big', false)}<p><b>${esc(fig.d.title)}</b> <span class="muted">${esc(fig.stage?.name ?? '')} · click or press D to enlarge</span></p></aside>` : ''}</div>
     <footer>
       ${phaseRibbon(it)}
       <div class="show-foot">${last ? `<p><span class="eyebrow">Last decision</span><b>${esc(last.title)}</b>${last.detail && (last.kind === 'question' || last.kind === 'decision') ? ` <span class="muted">${esc(last.detail)}</span>` : ''}</p>` : ''}${next ? `<p><span class="eyebrow">Up next</span><b>${esc(next.name)}</b> <span class="muted">${esc(next.plain ?? '')}</span></p>` : ''}</div>
@@ -298,14 +353,21 @@ function presenter(s: Snapshot, it: IntentView): string {
 function stageCard(it: IntentView, s: StageView): string {
   const live = s.slug === it.currentStage && (it.status === 'running' || it.status === 'parked');
   const files = s.artifacts.filter(readable).length;
+  const drawn = s.artifacts.reduce((n, a) => n + (a.diagrams?.length ?? 0), 0);
   const meta = [
     s.agent,
     s.status === 'awaiting' && s.waitingSince ? `waiting ${dur(Math.max(0, now() - s.waitingSince))}` : s.workMs + s.waitMs > 0 ? dur(s.workMs + s.waitMs) : '',
   ].filter(Boolean);
-  return `<button class="stage st-${s.status}${live ? ' live' : ''}${ui.stage === s.slug ? ' sel' : ''}" ${act('stage', { stage: s.slug })}>
+  const many = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`;
+  const badges = [
+    s.openQuestions ? `<i class="badge q">${many(s.openQuestions, 'open question')}</i>` : '',
+    s.revisions ? `<i class="badge r">sent back ${s.revisions}×</i>` : '',
+    files ? `<i class="badge">${many(files, 'output')}</i>` : '',
+    drawn ? `<i class="badge">${many(drawn, 'diagram')}</i>` : '',
+  ].join('');
+  return `<button class="stage st-${s.status}${live ? ' live' : ''}${ui.stage === s.slug ? ' sel' : ''}${flashing(s.slug)}" ${act('stage', { stage: s.slug })}${live ? ' aria-current="step"' : ''}>
     ${statusIcon(s.status)}
-    <span class="stage-body"><b>${esc(s.name)}</b><span>${esc(meta.join(' · ') || STATUS_WORD[s.status])}</span></span>
-    <span class="stage-badges">${s.openQuestions ? `<i class="badge q" title="Unanswered questions">${s.openQuestions}?</i>` : ''}${s.revisions ? `<i class="badge r" title="Times sent back">↺${s.revisions}</i>` : ''}${files ? `<i class="badge" title="Outputs">${files}</i>` : ''}</span>
+    <span class="stage-body">${live ? '<em class="here">You are here</em>' : ''}<b>${esc(s.name)}</b><span>${esc(meta.join(' · ') || STATUS_WORD[s.status])}</span>${badges ? `<span class="badges">${badges}</span>` : ''}</span>
   </button>`;
 }
 
@@ -315,14 +377,16 @@ function journey(it: IntentView): string {
     .filter((p) => ui.showExcluded || p.planned > 0)
     .map((p) => {
       const stages = p.stages.map((s) => stageOf(it, s)!).filter((s) => ui.showExcluded || s.status !== 'excluded');
-      return `<div class="lane"><div class="lane-head"><b>${esc(p.name)}</b><span>${p.done}/${p.planned}</span></div>
+      // Setting up is three short steps; once done it gets out of the way.
+      const slim = p.id === 'initialization' && p.done === p.planned;
+      return `<div class="lane${slim ? ' slim' : ''}"><div class="lane-head"><b>${esc(p.name)}</b><span>${p.done}/${p.planned}</span></div>
         <div class="meter"><i data-p="${p.planned ? p.done / p.planned : 0}"></i></div>
-        ${stages.map((s) => stageCard(it, s)).join('')}</div>`;
+        ${stages.map((s) => (slim ? `<button class="row st-${s.status}" ${act('stage', { stage: s.slug })}>${statusIcon(s.status)}<span class="row-body"><span>${esc(s.name)}</span></span></button>` : stageCard(it, s))).join('')}</div>`;
     })
     .join('');
   const units = it.units.length
     ? `<section class="card"><h3>Units</h3><table class="units"><tr><th>Unit</th><th>Owner</th>${it.units[0].cells.map((c) => `<th>${esc(stageOf(it, c.stage)?.name ?? c.stage)}</th>`).join('')}</tr>
-        ${it.units.map((u) => `<tr><td><b>${esc(u.unit)}</b></td><td>${esc(u.owner ?? '')}</td>${u.cells.map((c) => `<td title="${esc(STATUS_WORD[c.status])}">${statusIcon(c.status)}</td>`).join('')}</tr>`).join('')}</table></section>`
+        ${it.units.map((u) => `<tr><td><b>${esc(u.unit)}</b></td><td>${esc(u.owner ?? '')}</td>${u.cells.map((c) => `<td title="${esc(STATUS_WORD[c.status])}">${statusIcon(c.status)}<span class="sr">${esc(STATUS_WORD[c.status])}</span></td>`).join('')}</tr>`).join('')}</table></section>`
     : '';
   return `<div class="toolbar"><div class="legend">${(['done', 'active', 'awaiting', 'revising', 'pending', 'skipped'] as StageStatus[]).map((s) => `<span>${statusIcon(s)} ${STATUS_WORD[s]}</span>`).join('')}</div>
     ${hidden ? `<label class="toggle"><input type="checkbox" data-toggle="showExcluded" ${ui.showExcluded ? 'checked' : ''}> Show ${hidden} stages not in this plan</label>` : ''}</div>
@@ -332,13 +396,19 @@ function journey(it: IntentView): string {
 function timeline(it: IntentView): string {
   const rows = it.stages.filter((s) => s.segments.length && s.workMs + s.waitMs > 0);
   if (!rows.length) return `<div class="empty"><h2>No timings yet</h2><p>Timings come from the audit trail, which fills in as stages run.</p></div>`;
-  const max = Math.max(...rows.map((s) => s.workMs + s.waitMs));
-  return `<section class="card">${split(it)}</section>
-    <section class="card tl">${rows
+  const spans = rows.flatMap((s) => s.segments.filter((g) => g.to > g.from));
+  const scale = timeScale(spans, -new Date().getTimezoneOffset());
+  const days = scale.blocks.length && day(scale.blocks[0].from) !== day(scale.blocks[scale.blocks.length - 1].to);
+  const label = (t: number) => (days ? `${new Date(t).toLocaleDateString([], { weekday: 'short' })} ${clock(t)}` : clock(t));
+  const longest = rows.flatMap((s) => s.segments.filter((g) => g.kind === 'wait').map((g) => ({ s, g }))).sort((a, b) => b.g.to - b.g.from - (a.g.to - a.g.from))[0];
+  const axis = `<div class="tl-row tl-axis" aria-hidden="true"><span></span><span class="tl-bar">${scale.ticks.map((t) => `<em class="tick" data-x="${t.x}">${esc(label(t.at))}</em>`).join('')}${scale.gaps.map((g) => `<em class="gap" data-x="${g.x}" title="${esc(`${dur(g.ms)} with nothing happening is left out`)}">≈</em>`).join('')}</span><span></span></div>`;
+  return `<section class="card">${split(it)}
+      ${longest ? `<p class="longest">Longest wait for a person: <b>${dur(longest.g.to - longest.g.from)}</b> on <button class="link" ${act('stage', { stage: longest.s.slug })}>${esc(longest.s.name)}</button>${longest.g.open ? ', and still waiting' : `, from ${esc(label(longest.g.from))}`}.</p>` : ''}</section>
+    <section class="card tl">${axis}${rows
       .map((s) => {
         const bars = s.segments
           .filter((g) => g.to > g.from)
-          .map((g) => `<i class="seg-${g.kind}${g.open ? ' open' : ''}" data-p="${(g.to - g.from) / max}" title="${esc(`${g.kind === 'work' ? 'AI working' : 'Waiting on people'}: ${dur(g.to - g.from)} (${clock(g.from)} to ${g.open ? 'now' : clock(g.to)})`)}"></i>`)
+          .map((g) => `<i class="seg-${g.kind}${g.open ? ' open' : ''}" data-x="${scale.x(g.from)}" data-p="${scale.x(g.to) - scale.x(g.from)}" title="${esc(`${g.kind === 'work' ? 'AI working' : 'Waiting on people'}: ${dur(g.to - g.from)} (${clock(g.from)} to ${g.open ? 'now' : clock(g.to)})`)}"></i>`)
           .join('');
         return `<button class="tl-row" ${act('stage', { stage: s.slug })}>
           <span class="tl-name">${statusIcon(s.status)}<b>${esc(s.name)}</b></span>
@@ -347,42 +417,49 @@ function timeline(it: IntentView): string {
         </button>`;
       })
       .join('')}</section>
-    <p class="muted small">Times are elapsed, taken from the audit trail. They include any time the session sat idle.</p>`;
+    <p class="muted small">Times are elapsed, taken from the audit trail. They include any time the session sat idle.${scale.gaps.length ? ' ≈ marks a long quiet spell, such as overnight, that is left off the axis.' : ''}</p>`;
 }
 
 const FEED_ICON: Record<string, string> = { approved: 'done', rejected: 'revising', question: 'question', decision: 'star', skipped: 'skipped', review: 'file', parked: 'pause', workflow: 'pending', stage: 'active', unit: 'pending' };
 
+/** Approval comments that add nothing to the word "approved". */
+const NOTHING_TO_ADD = /^\s*(approve|approved|good|looks (good|right|correct|fine)|ok|okay|yes|lgtm)[.!]?\s*$/i;
+
 function feedRow(x: FeedItem): string {
+  const detail = x.kind === 'approved' && NOTHING_TO_ADD.test(x.detail ?? '') ? '' : x.detail;
+  const others = notChosen(x);
   return `<div class="feed-row fk-${x.kind}">
     <span class="feed-time">${esc(clock(x.at))}</span>
     ${icon(FEED_ICON[x.kind] ?? 'pending', x.kind === 'stage' ? 'still' : '')}
     <div class="feed-body"><b>${esc(x.title)}</b>${x.who ? ` <span class="who">${esc(x.who)}</span>` : ''}
-      ${x.detail ? `<p>${esc(x.detail)}</p>` : ''}</div>
+      ${detail ? `<p>${esc(detail)}</p>` : ''}
+      ${others.length ? `<p class="others">Not chosen: ${others.map((o) => `<s>${esc(o)}</s>`).join(' ')}</p>` : ''}</div>
   </div>`;
 }
 
 function decisions(it: IntentView): string {
   const filters: [string, string, (x: FeedItem) => boolean][] = [
-    ['all', 'Decisions', (x) => ['question', 'decision', 'approved', 'rejected'].includes(x.kind)],
-    ['question', 'Answers', (x) => x.kind === 'question'],
-    ['decision', 'Choices', (x) => x.kind === 'decision'],
+    ['all', 'Decisions', isDecision],
+    ['question', 'Answers', (x) => isDecision(x) && x.kind === 'question'],
+    ['decision', 'Choices', (x) => isDecision(x) && x.kind === 'decision'],
     ['approved', 'Approvals', (x) => x.kind === 'approved'],
     ['rejected', 'Sent back', (x) => x.kind === 'rejected'],
     ['everything', 'Everything', () => true],
   ];
   const active = filters.find((f) => f[0] === ui.filter) ?? filters[0];
   const items = it.feed.filter(active[2]).reverse();
-  let lastDay = '';
+  let last = '';
   const body = items
     .map((x) => {
-      const d = day(x.at);
-      const head = d !== lastDay ? `<h4 class="day">${esc(d)}</h4>` : '';
-      lastDay = d;
+      const where = `${stageOf(it, x.stage)?.name ?? 'Workflow'} · ${day(x.at)}`;
+      const head = where !== last ? `<h4 class="day">${esc(where)}</h4>` : '';
+      last = where;
       return head + feedRow(x);
     })
     .join('');
-  return `<div class="toolbar"><div class="chips">${filters.map(([id, label, fn]) => `<button class="chipbtn${active[0] === id ? ' on' : ''}" ${act('filter', { filter: id })}>${esc(label)} <i>${it.feed.filter(fn).length}</i></button>`).join('')}</div>
+  return `<div class="toolbar"><div class="chips">${filters.map(([id, label, fn]) => `<button class="chipbtn${active[0] === id ? ' on' : ''}" aria-pressed="${active[0] === id}" ${act('filter', { filter: id })}>${esc(label)} <i>${it.feed.filter(fn).length}</i></button>`).join('')}</div>
     <button class="btn" ${act('command', { id: 'aidlcLens.copyDecisions' })}>Copy as Markdown</button></div>
+    <div class="legend keys">${([['approved', 'Approved'], ['rejected', 'Sent back'], ['question', 'Answer'], ['decision', 'Choice']] as const).map(([k, label]) => `<span class="fk-${k}">${icon(FEED_ICON[k])} ${label}</span>`).join('')}</div>
     <section class="card">${body ? `<div class="feed">${body}</div>` : '<p class="muted">Nothing here yet. Answers, choices and approvals appear as the workflow records them.</p>'}</section>`;
 }
 
@@ -408,7 +485,14 @@ function outputRow(a: Artifact): string {
 function preview(it: IntentView, a?: Artifact): string {
   if (!a) return '<section class="card preview"><p class="muted">Choose an output to read it here.</p></section>';
   const p = previews.get(a.path);
-  const body = !p ? '<p class="muted">Loading…</p>' : p.error ? `<p class="muted">${esc(p.error)}</p>` : /\.(md|markdown)$/i.test(a.name) ? renderMarkdown(p.text ?? '') : `<pre><code>${esc(p.text)}</code></pre>`;
+  const stage = stageOf(it, a.stage);
+  const diagram = (source: string) => {
+    const failed = drawingOf(source);
+    if (failed && !failed.el) return `<p class="note warn">This diagram can't be drawn: ${esc(failed.error)}</p><pre><code>${esc(source)}</code></pre>`;
+    const d = a.diagrams?.find((x) => x.source === source);
+    return d ? figure({ d, a, stage }, 'inline', false) : `<span class="figure inline"><span class="frame">${slot(source)}</span></span>`;
+  };
+  const body = !p ? '<p class="muted">Loading…</p>' : p.error ? `<p class="muted">${esc(p.error)}</p>` : /\.(md|markdown)$/i.test(a.name) ? renderMarkdown(p.text ?? '', diagram) : `<pre><code>${esc(p.text)}</code></pre>`;
   return `<section class="card preview" aria-label="Preview of ${esc(a.name)}">
     <header><div><b>${esc(a.name)}</b><span class="muted">${esc([stageOf(it, a.stage)?.name, a.kind === 'key' ? 'read this first' : '', `changed ${ago(a.mtime)}`].filter(Boolean).join(' · '))}</span></div>
       <button class="btn primary" ${act('open', { path: a.path, line: a.questions?.firstOpenLine })}>${icon('open')} Open</button></header>
@@ -463,6 +547,7 @@ function guide(it: IntentView): string {
     ['Approval', 'At the end of most stages the AI stops. Someone reads the output, then approves it or sends it back with feedback.'],
     ['Agent', 'The AI playing a role for a stage, such as Product, Architect or Developer.'],
     ['Unit', 'A part of the system that can be designed and built on its own. Construction stages run once for each unit.'],
+    ['Diagram', 'A picture AI-DLC draws inside a document. Click one to fill the screen, then click a box to see what it connects to.'],
     ['Audit trail', 'The record of everything that happened: questions, answers, approvals and timings. Lens reads its history from here.'],
   ];
   return `<div class="grid2 even">
@@ -513,6 +598,12 @@ function drawer(it: IntentView): string {
     ${s.plain ? `<p class="lead">${esc(s.plain)}</p>` : ''}
     ${s.skipReason ? `<p class="note">Not in this plan: ${esc(s.skipReason)}</p>` : ''}
     ${s.lastFeedback ? `<p class="note warn"><b>Last feedback</b><br>${esc(s.lastFeedback)}</p>` : ''}
+    ${group('Read these', s.artifacts.filter(readable))}
+    ${figures(it).filter((f) => f.stage === s).length ? `<h4>Diagrams</h4><div class="gallery narrow">${figures(it).filter((f) => f.stage === s).map((f) => figure(f, 'small')).join('')}</div>` : ''}
+    ${toCome.length ? `<h4>Still to come</h4><p class="muted">${toCome.map((p) => esc(p)).join(', ')}</p>` : ''}
+    ${qa(s)}
+    ${group('Question files', s.artifacts.filter((a) => a.kind === 'questions'))}
+    <h4>About this stage</h4>
     <dl class="facts">
       ${fact('Led by', esc(s.agent ?? ''))}
       ${fact('Helped by', esc(s.support.map((a) => agentLabel(a)).join(', ')))}
@@ -526,10 +617,6 @@ function drawer(it: IntentView): string {
       ${fact('Feeds into', feeds.map((o) => link(o.slug)).join(', '))}
       ${fact('Runs', s.perUnit ? 'once for each unit of work' : '')}
     </dl>
-    ${group('Read these', s.artifacts.filter(readable))}
-    ${toCome.length ? `<h4>Still to come</h4><p class="muted">${toCome.map((p) => esc(p)).join(', ')}</p>` : ''}
-    ${qa(s)}
-    ${group('Question files', s.artifacts.filter((a) => a.kind === 'questions'))}
     ${group('AI reviews', s.artifacts.filter((a) => a.kind === 'review'))}
     ${group('Notes and other files', s.artifacts.filter((a) => a.kind === 'notes' || a.kind === 'other'))}
     ${history.length ? `<h4>What happened</h4><div class="feed compact">${history.map(feedRow).join('')}</div>` : ''}
@@ -537,22 +624,85 @@ function drawer(it: IntentView): string {
   </aside>`;
 }
 
+/* ---------- the diagram gallery and full-screen viewer ---------- */
+
+function diagrams(it: IntentView): string {
+  const all = figures(it);
+  if (!all.length) return `<div class="empty"><h2>No diagrams yet</h2><p>AI-DLC draws them in its architecture, component and design documents. Each one appears here as soon as it is written.</p></div>`;
+  return `<div class="gallery">${all.map((f) => figure(f, isWide(f) ? 'wide' : '')).join('')}</div>`;
+}
+
+/** The figure being viewed, or the first one in the same file if its heading has since changed. */
+function viewed(all: Figure[]): number {
+  const v = ui.viewer;
+  if (!v) return -1;
+  const exact = all.findIndex((f) => f.a.path === v.path && f.d.title === v.title);
+  return exact >= 0 ? exact : all.findIndex((f) => f.a.path === v.path);
+}
+
+function changeSummary(c: Changes | undefined): string {
+  if (!c) return 'Comparing with the version people last saw…';
+  const list = (n: string[]) => n.slice(0, 4).join(', ') + (n.length > 4 ? ` and ${n.length - 4} more` : '');
+  const links = (n: number, what: string) => (n ? `${n} connection${n === 1 ? '' : 's'} ${what}` : '');
+  const said = [c.added.length ? `Added: ${list(c.added)}` : '', c.gone.length ? `Removed: ${list(c.gone)}` : '', links(c.linksAdded, 'added'), links(c.linksGone, 'removed')].filter(Boolean);
+  return said.length ? said.join(' · ') : 'Same boxes and connections. Only the wording or layout changed.';
+}
+
+function viewer(it: IntentView): string {
+  const all = figures(it);
+  const at = viewed(all);
+  if (at < 0) {
+    ui.viewer = undefined;
+    return '';
+  }
+  const f = all[at];
+  const was = f.d.previous;
+  const before = !!was && ui.viewer!.before;
+  const shown = before ? was! : f.d.source;
+  const drawing = drawingOf(shown);
+  const tool = (label: string, name: string, data: Record<string, string | number>, extra = '') => `<button class="btn" ${act(name, data)} ${extra}>${label}</button>`;
+  return `<div class="viewer" role="dialog" aria-modal="true" aria-label="${esc(f.d.title)}">
+    <header>
+      <div class="viewer-title"><b>${esc(f.d.title)}</b><span class="muted">${esc([f.stage?.name, f.a.name].filter(Boolean).join(' · '))} · ${at + 1} of ${all.length}</span></div>
+      <div class="viewer-tools">
+        ${was ? `<span class="switch" role="group" aria-label="Version"><button ${act('before', { on: 1 })} aria-pressed="${before}">Before</button><button ${act('before', { on: 0 })} aria-pressed="${!before}">Now</button></span>` : ''}
+        ${all.length > 1 ? tool('‹', 'step', { dir: -1 }, 'aria-label="Previous diagram" title="Previous (←)"') + tool('›', 'step', { dir: 1 }, 'aria-label="Next diagram" title="Next (→)"') : ''}
+        ${tool('−', 'zoom', { by: 'out' }, 'aria-label="Zoom out"')}<span class="pct" data-zoom></span>${tool('+', 'zoom', { by: 'in' }, 'aria-label="Zoom in"')}${tool('Fit', 'zoom', { by: 'fit' }, 'title="Fit to screen (0)"')}
+        ${tool('Copy source', 'copy', {})}
+        ${tool(`${icon('open')} Open file`, 'open', { path: f.a.path, line: f.d.line })}
+        ${tool(icon('close'), 'shut', {}, 'aria-label="Close" title="Close (Esc)"')}
+      </div>
+    </header>
+    ${was ? `<p class="viewer-changes${before ? ' before' : ''}">${esc(changeSummary(changes(was, f.d.source)))}</p>` : ''}
+    ${
+      drawing && !drawing.el
+        ? `<div class="viewer-broken"><h2>This diagram can't be drawn</h2><p>${esc(drawing.error)}${drawing.errorLine ? ` (line ${drawing.errorLine} of the diagram)` : ''}</p>${f.d.alt ? `<p class="lead">${esc(f.d.alt)}</p>` : ''}<pre><code>${esc(shown)}</code></pre></div>`
+        : `<div class="canvas">${slot(shown)}</div>`
+    }
+    ${was ? `<span hidden>${slot(before ? f.d.source : was)}</span>` : ''}
+    <footer><span data-said aria-live="polite"></span>
+      ${drawing?.tidied.length ? `<span class="muted">Punctuation tidied on line ${drawing.tidied.join(', ')} so it could be drawn. The file is unchanged.</span>` : ''}
+      ${f.d.alt && drawing?.el ? `<details><summary>In words</summary><p>${esc(f.d.alt)}</p></details>` : ''}</footer>
+  </div>`;
+}
+
 /* ---------- shell ---------- */
 
 function dashboard(s: Snapshot): string {
   const it = s.intent;
   if (!it) return banner(s) + empty(s);
-  const side = ui.stage ? `<div class="scrim" ${act('close')}></div>${drawer(it)}` : '';
+  const side = (ui.stage ? `<div class="scrim" ${act('close')}></div>${drawer(it)}` : '') + (ui.viewer ? viewer(it) : '');
   if (ui.presenter) return presenter(s, it) + side;
   const tabs: [Tab, string, number?][] = [
     ['overview', 'Now', it.attention.length || undefined],
     ['journey', 'Journey'],
+    ['diagrams', 'Diagrams', figures(it).length || undefined],
     ['timeline', 'Timeline'],
     ['decisions', 'Decisions', it.totals.decisions || undefined],
     ['outputs', 'Outputs', it.totals.outputs || undefined],
     ['guide', 'Guide'],
   ];
-  const body = ({ overview, journey, timeline, decisions, outputs, guide }[ui.tab] ?? overview)(it);
+  const body = ({ overview, journey, diagrams, timeline, decisions, outputs, guide }[ui.tab] ?? overview)(it);
   return `${banner(s)}
   <header class="top">
     <div class="top-title">
@@ -562,7 +712,7 @@ function dashboard(s: Snapshot): string {
       <div class="chips">${chip(it.scope && `${it.plan ?? titleFromSlug(it.scope)} plan`)}${chip(it.projectType)}${chip(it.depth && `${it.depth} depth`)}${chip(it.startedAt ? `Started ${ago(it.startedAt)}` : '')}${chip(`${it.done} of ${it.planned} stages`)}</div>
     </div>
     <div class="top-actions">
-      ${s.intents.length > 1 ? `<select data-select="intent" aria-label="Intent">${s.intents.map((i) => `<option value="${esc(i.dirName)}" ${i.dirName === it.dirName ? 'selected' : ''}>${esc(i.label)}${i.active ? ' (active)' : ''} · ${esc(i.status)}</option>`).join('')}</select>` : ''}
+      ${s.intents.length > 1 ? `<select data-select="intent" aria-label="Intent">${s.intents.map((i) => `<option value="${esc(i.dirName)}" ${i.dirName === it.dirName ? 'selected' : ''}>${esc(i.label)}${i.active ? ' (active)' : ''} · ${esc(i.waiting ? 'waiting' : i.status)}</option>`).join('')}</select>` : ''}
       <button class="btn" ${act('presenter')} title="One big screen for the room">${icon('screen')} Presenter</button>
     </div>
   </header>
@@ -570,6 +720,11 @@ function dashboard(s: Snapshot): string {
   <main class="tabbody tab-${ui.tab}">${body}</main>
   ${side}`;
 }
+
+const signature = (el: HTMLElement) => ['act', 'tab', 'stage', 'path', 'title', 'group', 'filter', 'id', 'dir', 'by', 'on'].map((k) => el.dataset[k] ?? '').join('|');
+const buttonFor = (sig: string) => Array.from(root.querySelectorAll<HTMLElement>('button[data-act]')).find((el) => signature(el) === sig);
+/** The button that opened the viewer, so focus can go back to it. */
+let opener: string | undefined;
 
 function render(keepFocus = false) {
   if (!snap) return;
@@ -579,19 +734,27 @@ function render(keepFocus = false) {
   const kept = root.querySelector<HTMLElement>('[data-keep]');
   const keep = kept && { id: kept.dataset.keep, top: kept.scrollTop };
   // The page is rebuilt on every change, so find the focused button again for keyboard users.
-  const sig = (el: HTMLElement) => ['act', 'tab', 'stage', 'path', 'group', 'filter', 'id'].map((k) => el.dataset[k] ?? '').join('|');
-  const was = document.activeElement instanceof HTMLButtonElement ? sig(document.activeElement) : undefined;
+  const was = document.activeElement instanceof HTMLButtonElement ? signature(document.activeElement) : undefined;
   const focused = keepFocus ? (document.activeElement as HTMLInputElement | null) : null;
   const caret = focused?.selectionStart ?? null;
   root.innerHTML = mode === 'sidebar' ? sidebar(snap) : dashboard(snap);
   // Sizes are applied through the DOM so the page needs no inline styles.
   root.querySelectorAll<HTMLElement>('[data-p]').forEach((el) => el.style.setProperty('--p', el.dataset.p ?? '0'));
+  root.querySelectorAll<HTMLElement>('[data-x]').forEach((el) => el.style.setProperty('--x', el.dataset.x ?? '0'));
+  mount(root, () => render(true));
+  if (ui.viewer && snap.intent) {
+    const all = figures(snap.intent);
+    const d = all[viewed(all)]?.d;
+    const before = !!d?.previous && ui.viewer.before;
+    mountViewer(root, `${ui.viewer.path}|${ui.viewer.title}`, d?.previous ? (before ? d.source : d.previous) : undefined, before);
+  }
   if (document.scrollingElement) document.scrollingElement.scrollTop = scroll;
   const d = root.querySelector('.drawer');
   if (d) d.scrollTop = drawerScroll;
   const pane = root.querySelector<HTMLElement>('[data-keep]');
   if (pane && keep && pane.dataset.keep === keep.id) pane.scrollTop = keep.top;
-  if (was) Array.from(root.querySelectorAll<HTMLElement>('button[data-act]')).find((el) => sig(el) === was)?.focus({ preventScroll: true });
+  if (was) buttonFor(was)?.focus({ preventScroll: true });
+  if (ui.viewer && !root.querySelector('.viewer')?.contains(document.activeElement)) root.querySelector<HTMLElement>('.viewer [data-act="shut"]')?.focus({ preventScroll: true });
   if (focused?.dataset.input) {
     const again = root.querySelector<HTMLInputElement>(`[data-input="${focused.dataset.input}"]`);
     again?.focus();
@@ -624,6 +787,24 @@ root.addEventListener('click', (e) => {
     case 'presenter':
       ui.presenter = !ui.presenter;
       break;
+    case 'diagram':
+      opener = signature(el);
+      ui.viewer = { path: d.path!, title: d.title ?? '', before: false };
+      break;
+    case 'shut':
+      return shut();
+    case 'step':
+      return step(Number(d.dir));
+    case 'before':
+      if (ui.viewer) ui.viewer.before = d.on === '1';
+      break;
+    case 'zoom':
+      return zoom(root, d.by === 'fit' ? 'fit' : d.by === 'in' ? 1.25 : 0.8);
+    case 'copy': {
+      const all = snap?.intent ? figures(snap.intent) : [];
+      const fig = all[viewed(all)];
+      return fig && vscode.postMessage({ type: 'copy', text: ui.viewer?.before ? fig.d.previous : fig.d.source });
+    }
     case 'group':
       ui.groups[d.group!] = d.open !== '1';
       break;
@@ -656,21 +837,69 @@ root.addEventListener('input', (e) => {
     render(true);
   }
 });
-document.addEventListener('keydown', (e) => {
-  if (e.key !== 'Escape' || (!ui.stage && !ui.presenter)) return;
-  if (ui.stage) ui.stage = undefined;
-  else ui.presenter = false;
+function shut() {
+  ui.viewer = undefined;
   render();
+  if (opener) buttonFor(opener)?.focus({ preventScroll: true });
+}
+
+function step(by: number) {
+  if (!snap?.intent || !ui.viewer) return;
+  const all = figures(snap.intent);
+  const next = all[(viewed(all) + by + all.length) % all.length];
+  ui.viewer = { path: next.a.path, title: next.d.title, before: false };
+  render();
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const typing = e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement;
+  if (e.key === 'Escape') {
+    if (ui.viewer) return shut();
+    if (!ui.stage && !ui.presenter) return;
+    if (ui.stage) ui.stage = undefined;
+    else ui.presenter = false;
+    render();
+  } else if (typing) return;
+  else if (ui.viewer) {
+    if (e.key === 'ArrowLeft') step(-1);
+    else if (e.key === 'ArrowRight') step(1);
+    else if (e.key === '+' || e.key === '=') zoom(root, 1.25);
+    else if (e.key === '-') zoom(root, 0.8);
+    else if (e.key === '0') zoom(root, 'fit');
+  } else if ((e.key === 'd' || e.key === 'D') && ui.presenter && snap?.intent) {
+    root.querySelector<HTMLElement>('.show-figure .figure')?.click();
+  } else if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && (e.target as HTMLElement).getAttribute?.('role') === 'tab') {
+    const tabs = Array.from(root.querySelectorAll<HTMLElement>('[role="tab"]'));
+    const next = tabs[(tabs.indexOf(e.target as HTMLElement) + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length];
+    next.click();
+    root.querySelector<HTMLElement>(`[role="tab"][data-tab="${next.dataset.tab}"]`)?.focus();
+  }
 });
+
+listen(root);
 
 window.addEventListener('message', (e: MessageEvent) => {
   const m = e.data as { type: string; snap?: Snapshot; mode?: typeof mode; presenter?: boolean; stage?: string; tab?: Tab; path?: string; text?: string; clipped?: boolean; error?: string };
   if (m.type === 'snapshot' && m.snap) {
     const first = !snap;
     const changedIntent = snap?.intent?.dirName !== m.snap.intent?.dirName;
+    if (!first && !changedIntent && snap?.intent && m.snap.intent) {
+      const old = new Map(snap.intent.stages.map((s) => [s.slug, s.status]));
+      const moved = m.snap.intent.stages.filter((s) => old.get(s.slug) !== s.status).map((s) => s.slug);
+      if (moved.length) {
+        flash = new Set(moved);
+        flashUntil = Date.now() + 2500;
+      }
+    }
     snap = m.snap;
+    if (snap.intent) {
+      const h = headline(snap.intent, splitAttention(snap.intent).lead);
+      const said = `${h.word}: ${h.title}`;
+      if (voice.textContent !== said) voice.textContent = said;
+    }
     if (m.mode) mode = m.mode;
-    if (changedIntent) ui.file = undefined;
+    if (changedIntent) ui.file = ui.viewer = undefined;
     if (changedIntent && snap.intent && !stageOf(snap.intent, ui.stage)) ui.stage = undefined;
     // Don't close a dropdown the user has open; the next update will catch up.
     if (!first && document.activeElement instanceof HTMLSelectElement) return;

@@ -2,8 +2,9 @@ import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 import { buildIntent, type RawFile, type RawIntent } from './build';
 import { BUILT_IN_STAGES, stagesFromGraph } from './catalog';
+import { findDiagrams } from './diagrams';
 import { countQuestions, mergeAudit, parseAudit, parseRegistry, parseState, registryMatches, type RegistryEntry } from './parse';
-import type { HealthRow, IntentSummary, IntentView, Snapshot, StageDef } from './types';
+import type { Diagram, HealthRow, IntentSummary, IntentView, Snapshot, StageDef } from './types';
 
 /**
  * Everything in this file only reads. The extension changes nothing in the
@@ -23,6 +24,21 @@ async function readText(file: string, max = MAX_TEXT): Promise<string | undefine
   } catch {
     return undefined;
   }
+}
+
+const diagramCache = new Map<string, { stamp: string; diagrams: Diagram[] }>();
+
+/** Diagrams in a Markdown file. Each version of a file is read once. */
+async function diagramsIn(file: string, stat: { mtimeMs: number; size: number }): Promise<Diagram[] | undefined> {
+  if (!file.endsWith('.md') || stat.size > 1024 * 1024) return undefined;
+  const stamp = `${stat.mtimeMs}:${stat.size}`;
+  let hit = diagramCache.get(file);
+  if (hit?.stamp !== stamp) {
+    if (diagramCache.size > 5000) diagramCache.clear();
+    hit = { stamp, diagrams: findDiagrams((await readText(file)) ?? '') };
+    diagramCache.set(file, hit);
+  }
+  return hit!.diagrams.length ? hit!.diagrams.map((d) => ({ ...d })) : undefined;
 }
 
 async function readJson(file: string, max = MAX_TEXT): Promise<unknown> {
@@ -101,6 +117,7 @@ async function walk(root: string, recordDir: string): Promise<RawFile[]> {
             rel: path.relative(root, full).split(path.sep).join('/'),
             mtime: stat.mtimeMs,
             size: stat.size,
+            diagrams: await diagramsIn(full, stat),
           };
           if (/-questions\.md$/.test(e.name)) {
             const text = await readText(full, 1024 * 1024);
@@ -152,7 +169,7 @@ async function codeKnowledge(root: string, spaceDir: string): Promise<RawFile[]>
       const full = path.join(base, repo, name);
       try {
         const stat = await fs.stat(full);
-        out.push({ path: full, rec: `codekb/${repo}/${name}`, rel: path.relative(root, full).split(path.sep).join('/'), mtime: stat.mtimeMs, size: stat.size, stage: 'reverse-engineering' });
+        out.push({ path: full, rec: `codekb/${repo}/${name}`, rel: path.relative(root, full).split(path.sep).join('/'), mtime: stat.mtimeMs, size: stat.size, diagrams: await diagramsIn(full, stat), stage: 'reverse-engineering' });
       } catch {
         /* ignore */
       }

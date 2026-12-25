@@ -23,7 +23,8 @@ function inline(raw: string): string {
 
 const cells = (line: string) => line.trim().replace(/^\||\|$/g, '').split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, '|'));
 
-export function renderMarkdown(source: string): string {
+/** `diagram` returns the HTML for a Mermaid block, or undefined to show it as text. */
+export function renderMarkdown(source: string, diagram?: (source: string) => string | undefined): string {
   const lines = source.replace(/\r\n?/g, '\n').replace(/^\uFEFF?---\n[\s\S]*?\n---(\n|$)/, '').replace(/<!--[\s\S]*?-->/g, '').split('\n');
   const out: string[] = [];
   let para: string[] = [];
@@ -41,7 +42,9 @@ export function renderMarkdown(source: string): string {
       flush();
       const body: string[] = [];
       while (++i < lines.length && !lines[i].trim().startsWith(fence[1])) body.push(lines[i]);
-      out.push(`${fence[2] ? `<span class="md-lang">${esc(fence[2])}</span>` : ''}<pre><code>${esc(body.join('\n'))}</code></pre>`);
+      const drawn = fence[2].toLowerCase() === 'mermaid' && i < lines.length ? diagram?.(body.join('\n').trim()) : undefined;
+      if (drawn) out.push(drawn);
+      else out.push(`${fence[2] ? `<span class="md-lang">${esc(fence[2])}</span>` : ''}<pre><code>${esc(body.join('\n'))}</code></pre>`);
       continue;
     }
     if (!line.trim()) {

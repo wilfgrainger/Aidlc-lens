@@ -5,6 +5,7 @@ import type {
   Artifact,
   ArtifactKind,
   AttentionItem,
+  Diagram,
   FeedItem,
   IntentView,
   PhaseView,
@@ -23,6 +24,7 @@ export interface RawFile {
   mtime: number;
   size: number;
   questions?: { total: number; open: number; firstOpenLine?: number; items: { q: string; a: string; line: number }[] };
+  diagrams?: Diagram[];
   /** Set for files that live outside the record (the shared code knowledge base). */
   stage?: string;
 }
@@ -62,6 +64,7 @@ function classify(file: RawFile, defs: Map<string, StageDef>): Artifact | null {
     mtime: file.mtime,
     size: file.size,
     questions: file.questions,
+    diagrams: file.diagrams,
   });
 
   if (file.stage) return make('output', file.stage);
@@ -90,6 +93,9 @@ function classify(file: RawFile, defs: Map<string, StageDef>): Artifact | null {
   if (names.includes(base)) return make('output', stage, unit);
   return make('other', stage, unit);
 }
+
+/** Something a person decided, as opposed to housekeeping or something the AI did. */
+export const isDecision = (x: FeedItem) => !x.routine && ['question', 'decision', 'approved', 'rejected'].includes(x.kind);
 
 const KIND_ORDER: Record<ArtifactKind, number> = { key: 0, output: 1, questions: 2, review: 3, check: 4, notes: 5, other: 6 };
 
@@ -162,7 +168,7 @@ export function buildIntent(raw: RawIntent, catalog: StageDef[], now: number): I
   };
 
   const gates = new Map<string, { stage: string; unit?: string; since: number; artifacts?: string; checkpoint?: string }>();
-  const asks = new Map<string, { stage?: string; unit?: string; at: number; text: string; options: string[]; approval: boolean; checkpoint?: string }>();
+  const asks = new Map<string, { stage?: string; unit?: string; at: number; text: string; options: string[]; approval: boolean; routine: boolean; checkpoint?: string }>();
   const dropAsks = (stage?: string, unit?: string) => {
     for (const [id, q] of asks) if (q.stage === stage && (!unit || q.unit === unit)) asks.delete(id);
   };
@@ -282,6 +288,8 @@ export function buildIntent(raw: RawIntent, catalog: StageDef[], now: number): I
           text: x['Decision'] || x['Checkpoint'] || 'A question',
           options: (x['Options'] ?? '').split(',').map((o) => o.trim()).filter(Boolean),
           approval: /^(unit-checkpoint|swarm-batch)$/.test(type) || /unit approval/i.test(x['Checkpoint'] ?? ''),
+          // These ask how to run the workflow, not what to build.
+          routine: /^(answer-mode|summary-confirmation)$/.test(type) || /summary confirmation/i.test(x['Checkpoint'] ?? ''),
           checkpoint: x['Checkpoint'] || undefined,
         });
         break;
@@ -298,6 +306,8 @@ export function buildIntent(raw: RawIntent, catalog: StageDef[], now: number): I
           title: hit ? hit[1].text : 'Answer recorded',
           detail: short(answer, 600),
           who: who ?? (x['Answer Source'] ? 'chosen by the AI' : undefined),
+          options: hit && hit[1].options.length ? hit[1].options : undefined,
+          routine: hit?.[1].routine || e.event === 'SUMMARY_CONFIRMATION_RECORDED' || undefined,
         });
         break;
       }
@@ -548,7 +558,7 @@ export function buildIntent(raw: RawIntent, catalog: StageDef[], now: number): I
       workMs: stages.reduce((n, s) => n + s.workMs, 0),
       waitMs: stages.reduce((n, s) => n + s.waitMs, 0),
       revisions: stages.reduce((n, s) => n + s.revisions, 0),
-      decisions: feed.filter((x) => ['question', 'decision', 'approved', 'rejected'].includes(x.kind)).length,
+      decisions: feed.filter(isDecision).length,
       outputs,
     },
     looseArtifacts: loose,
@@ -558,14 +568,25 @@ export function buildIntent(raw: RawIntent, catalog: StageDef[], now: number): I
 }
 
 /** The decision log as Markdown, for pasting into meeting notes. */
+/** The options that were turned down. Empty when the answer does not clearly match one of them. */
+export function notChosen(x: FeedItem): string[] {
+  if (!x.options?.length || !x.detail) return [];
+  const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+  const said = norm(x.detail);
+  const picked = x.options.filter((o) => norm(o) === said);
+  return picked.length === 1 ? x.options.filter((o) => o !== picked[0]) : [];
+}
+
 export function decisionsMarkdown(intent: IntentView): string {
-  const keep = intent.feed.filter((x) => ['question', 'decision', 'approved', 'rejected', 'skipped'].includes(x.kind));
+  const keep = intent.feed.filter((x) => isDecision(x) || x.kind === 'skipped');
   const lines = [`# Decision log: ${intent.label}`, ''];
   if (intent.request) lines.push(`> ${intent.request.replace(/\n+/g, ' ')}`, '');
   for (const x of keep) {
     const when = new Date(x.at).toISOString().replace('T', ' ').slice(0, 16);
     lines.push(`- **${when} UTC: ${x.title}**${x.who ? ` (${x.who})` : ''}`);
     if (x.detail) lines.push(`  ${x.detail.replace(/\n+/g, ' ')}`);
+    const others = notChosen(x);
+    if (others.length) lines.push(`  Not chosen: ${others.join('; ')}`);
   }
   if (!keep.length) lines.push('No decisions recorded yet.');
   return lines.join('\n') + '\n';

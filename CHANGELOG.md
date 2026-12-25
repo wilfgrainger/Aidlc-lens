@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0
+
+- **Diagrams.** A new tab draws every Mermaid diagram the workflow has written. They also appear in the document preview, on the Now view and on the presenter screen.
+- A full-screen viewer with pan, zoom, connection tracing, and a **Before / Now** comparison of what changed since the last review.
+- **Journey** marks where you are. **Timeline** has a clock axis and names the longest wait. **Decisions** are grouped by stage and list the options that were not chosen.
+- **Presenter mode** fits one screen at common sizes, including a 1280-wide projector.
+- Better text contrast in light themes, more room for the sidebar's Now view, and clearer "parked" and "waiting for your answer" labels.
+
 ## 0.3.0
 
 - **Now** leads with one thing: what is happening, a button to read the document that needs approval, and a live clock. Anything else outstanding is listed once, beside it.

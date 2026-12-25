@@ -33,6 +33,18 @@ export interface StageDef {
 
 export type ArtifactKind = 'key' | 'output' | 'questions' | 'review' | 'notes' | 'check' | 'other';
 
+/** A Mermaid diagram found inside a document. */
+export interface Diagram {
+  title: string;
+  /** 1-based line in the file where the diagram's own text starts. */
+  line: number;
+  source: string;
+  /** The plain-text description AI-DLC writes under a diagram, for when it cannot be seen. */
+  alt?: string;
+  /** How it looked when people last saw it, if the AI has changed it since. */
+  previous?: string;
+}
+
 export interface Artifact {
   name: string;
   /** Absolute path on disk. */
@@ -46,6 +58,7 @@ export interface Artifact {
   size: number;
   /** Questions files only. */
   questions?: { total: number; open: number; firstOpenLine?: number; items: { q: string; a: string; line: number }[] };
+  diagrams?: Diagram[];
 }
 
 export interface Segment {
@@ -119,6 +132,10 @@ export interface FeedItem {
   who?: string;
   stage?: string;
   unit?: string;
+  /** The options that were on the table, for a choice. */
+  options?: string[];
+  /** Workflow housekeeping, such as "Does this summary look correct?". Left out unless someone asks for everything. */
+  routine?: boolean;
 }
 
 export interface UnitRow {

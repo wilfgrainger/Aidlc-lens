@@ -91,6 +91,36 @@ const audit = (events: Ev[]) =>
 
 const doc = (title: string, body: string) => `# ${title}\n\n${body}\n`;
 
+const mermaid = (source: string) => '```mermaid\n' + source + '\n```\n';
+
+const TODAY = `flowchart TD
+  App[Warehouse app] --> Mono[Inventory application]
+  Portal[Supplier portal] --> Mono
+  Mono --> DB[(Shared database)]
+  Reports[Report scripts] -->|read directly| DB`;
+
+export const TARGET = `flowchart LR
+  App[Warehouse app] --> Stock[Stock service]
+  Portal[Supplier portal] --> Orders[Orders service]
+  subgraph platform [Inventory platform]
+    Stock -->|reserves| Orders
+    Orders -->|order events| Reporting[Reporting service]
+    Stock --> StockDB[(Stock database)]
+    Orders --> OrdersDB[(Orders database)]
+    Reporting --> Replica[(Read replica)]
+  end`;
+
+const ORDER_FLOW = `sequenceDiagram
+  actor P as Picker
+  participant S as Stock service
+  participant O as Orders service
+  participant R as Reporting service
+  P->>S: Reserve stock
+  S-->>P: Reserved
+  P->>O: Place order
+  O->>S: Confirm reservation
+  O-)R: Order placed`;
+
 export function makeFixture(root: string) {
   write(path.join(root, '.claude/tools/data/harness.json'), JSON.stringify({ schemaVersion: 1, name: 'claude', harnessDir: '.claude', productName: 'Claude Code', rulesSubdir: 'rules' }));
   write(path.join(root, '.claude/tools/data/aidlc-stamp.json'), JSON.stringify({ schemaVersion: 1, frameworkVersion: '2.12.0', distribution: 'claude', harnessDir: '.claude' }));
@@ -198,14 +228,15 @@ export function makeFixture(root: string) {
   out('inception/requirements-analysis/memory.md', 'Stage notes', '## Interpretations\n- Treated "trading hours" as 07:00 to 19:00 UK time.');
   out('inception/user-stories/stories.md', 'User stories', '- As a picker, I see live stock for a bin.\n- As a finance analyst, I get the weekly stock report by 08:00 on Monday.');
   out('inception/user-stories/personas.md', 'Personas', '**Picker**, **Finance analyst**, **Supplier**');
-  out('inception/domain-design/components.md', 'Components', '## Target state\n\n```mermaid\nflowchart LR\n  Stock --> Orders\n  Orders --> Reporting\n```\n\n- **Stock service** owns stock levels and bins.\n- **Orders service** owns orders and their history.\n- **Reporting service** reads from a replica and owns no source data.');
+  out('inception/domain-design/components.md', 'Components', `## Target state\n\n${mermaid(TARGET)}\nText fallback: the warehouse app and supplier portal call separate stock and orders services, each with its own database. Reporting reads a replica.\n\n## Placing an order\n\n${mermaid(ORDER_FLOW)}\n` + '- **Stock service** owns stock levels and bins.\n- **Orders service** owns orders and their history.\n- **Reporting service** reads from a replica and owns no source data.');
   out('inception/domain-design/decisions.md', 'Decisions', '## D1. Three services, each owning its data\n**Chosen:** B. **Why:** independent change without paying for an event bus yet.');
   write(path.join(a, 'inception/domain-design/domain-design-questions.md'), '# Questions\n\n## Q1. [Architect] Should Reporting read from a replica or its own store?\n[Answer]: A replica for now.\n\n## Q2. [Architect] Who owns the supplier records: Stock or Orders?\n[Answer]:\n\n## Q3. [Architect] Is an event bus allowed in phase one?\n[Answer]: No, phase two.\n');
   out('inception/domain-design/reviews/review-01.md', 'Review 1', 'Verdict: NOT-READY. Ownership of supplier records is unclear.');
   out('inception/domain-design/reviews/review-02.md', 'Review 2', 'Verdict: READY');
   out('verification/phase-check-ideation.md', 'Ideation phase check', 'All ideation outputs are present.');
   for (const n of ['business-overview', 'architecture', 'code-structure', 'technology-stack', 'dependencies']) {
-    write(path.join(root, `aidlc/spaces/default/codekb/inventory-service/${n}.md`), doc(n, 'Generated from the existing code.'));
+    const body = n === 'architecture' ? `Generated from the existing code.\n\n## The system today\n\n${mermaid(TODAY)}\nText fallback: one application serves the warehouse app and supplier portal, and report scripts read its database directly.` : 'Generated from the existing code.';
+    write(path.join(root, `aidlc/spaces/default/codekb/inventory-service/${n}.md`), doc(n, body));
   }
 
   /* ---- Intent 2: a finished bug fix ---- */
