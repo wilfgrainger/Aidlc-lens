@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.0
+
+- **Honest time.** Lens no longer counts idle time as AI work. When the AI's session has ended, or nothing has been recorded for 30 minutes, it says so on every screen and leaves that time out. Before this, a project left untouched for 40 days showed "AI working 40d".
+- A long step is not mistaken for a stopped one: Lens also reads the heartbeat AI-DLC's hooks leave.
+- **Search everything.** Press **/** to search every document, decision and stage, then jump to the line.
+- **Tokens and cost** by stage and by agent, where AI-DLC records them (Claude Code).
+- **Before / Now** on diagrams survives closing or reloading VS Code, for a day.
+- An approval left overnight no longer squashes the rest of the timeline.
+
 ## 0.4.0
 
 - **Diagrams.** A new tab draws every Mermaid diagram the workflow has written. They also appear in the document preview, on the Now view and on the presenter screen.

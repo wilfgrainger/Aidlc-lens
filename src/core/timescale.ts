@@ -1,3 +1,5 @@
+import type { Segment } from './types';
+
 /* A time axis that leaves out long stretches when nothing was happening, such as overnight. */
 
 export interface Block {
@@ -15,6 +17,18 @@ export interface TimeScale {
 }
 
 const MIN = 60_000;
+/** A wait longer than this has its middle left off the axis; `EDGE` is kept at each end. */
+const LONG_WAIT = 60 * MIN;
+const EDGE = 10 * MIN;
+
+/** The stretches worth giving room to: all the AI's work, and the start and end of each wait. */
+export function axisSpans(segments: Segment[]): { from: number; to: number }[] {
+  return segments.flatMap((g) => {
+    if (g.kind === 'idle') return [];
+    if (g.kind === 'wait' && g.to - g.from > LONG_WAIT) return [{ from: g.from, to: g.from + EDGE }, { from: g.to - EDGE, to: g.to }];
+    return [{ from: g.from, to: g.to }];
+  });
+}
 const STEPS = [1, 2, 5, 10, 15, 30, 60, 120, 180, 360, 720, 1440, 2880, 10_080, 20_160, 43_200].map((m) => m * MIN);
 /** Width given to each stretch that is left out. */
 const GAP = 0.035;

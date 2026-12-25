@@ -1,9 +1,11 @@
 import { isDecision, notChosen } from '../core/build';
 import { agentLabel, PHASES, titleFromSlug } from '../core/catalog';
-import { splitAttention, stopwatch } from '../core/lead';
-import { timeScale } from '../core/timescale';
-import type { Artifact, AttentionItem, Diagram, FeedItem, IntentView, Snapshot, StageStatus, StageView } from '../core/types';
+import { headline, splitAttention, stopwatch } from '../core/lead';
+import { axisSpans, timeScale } from '../core/timescale';
+import type { FileHit } from '../core/search';
+import type { Artifact, AttentionItem, Diagram, FeedItem, IntentView, Snapshot, StageStatus, StageView, TokenCount } from '../core/types';
 import { type Changes, changes, drawingOf, listen, mount, mountViewer, slot, zoom } from './draw';
+import { marked, markIn } from './find';
 import { esc, renderMarkdown } from './markdown';
 
 /* The webview: renders one Snapshot. It holds no data of its own and can only ask the extension to open things. */
@@ -26,9 +28,11 @@ interface UiState {
   groups: Record<string, boolean>;
   /** The diagram filling the screen. */
   viewer?: { path: string; title: string; before: boolean };
+  /** What is typed in the search box. While it holds something, the results replace the tab. */
+  search: string;
 }
 const saved = (vscode.getState() as Partial<UiState> | undefined) ?? {};
-const ui: UiState = { tab: 'overview', presenter: false, filter: 'all', showExcluded: false, showSupporting: false, query: '', groups: {}, ...saved };
+const ui: UiState = { tab: 'overview', presenter: false, filter: 'all', showExcluded: false, showSupporting: false, query: '', groups: {}, ...saved, search: '' };
 let snap: Snapshot | undefined;
 interface Preview {
   text?: string;
@@ -37,6 +41,11 @@ interface Preview {
 }
 const previews = new Map<string, Preview>();
 const asked = new Map<string, number>();
+/** The latest answer from the extension to a search of the documents. */
+let found: { q: string; hits: FileHit[] } | undefined;
+let searchTimer: ReturnType<typeof setTimeout> | undefined;
+/** The search result being read, so it can be marked in the preview. */
+let reading: { path: string; q: string; text: string; scrolled: boolean } | undefined;
 let mode: 'sidebar' | 'dashboard' = document.body.dataset.mode === 'sidebar' ? 'sidebar' : 'dashboard';
 const root = document.getElementById('app')!;
 /** Below this width there is no room for the preview pane, so outputs open in the editor instead. */
@@ -73,6 +82,8 @@ const ICON: Record<string, string> = {
   revising: '<svg viewBox="0 0 16 16"><path d="M13 8a5 5 0 1 1-1.6-3.7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M13.4 2.2v3.2h-3.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   pending: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
   skipped: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="2.4 2.4"/><path d="M6 5.5l3 2.5-3 2.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  quiet: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M5 8h6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>',
+  search: '<svg viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.6" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10.5 10.5L14 14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>',
   excluded: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.2" fill="currentColor"/></svg>',
   file: '<svg viewBox="0 0 16 16"><path d="M4 1.8h5l3 3v9.4H4z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M9 1.8v3h3" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>',
   star: '<svg viewBox="0 0 16 16"><path d="M8 1.6l1.9 4 4.4.6-3.2 3 .8 4.3L8 11.4l-3.9 2.1.8-4.3-3.2-3 4.4-.6z" fill="currentColor"/></svg>',
@@ -84,7 +95,10 @@ const ICON: Record<string, string> = {
   close: '<svg viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>',
 };
 const icon = (name: string, cls = '') => `<span class="ic ${cls}" aria-hidden="true">${ICON[name] ?? ''}</span>`;
-const statusIcon = (s: StageStatus) => icon(s, `st-${s}`);
+/** A stage's status, or 'quiet' when it is meant to be in progress but the AI has gone silent. */
+type Look = StageStatus | 'quiet';
+const statusIcon = (s: Look) => icon(s, `st-${s}`);
+const look = (it: IntentView, s: StageView): Look => (it.quiet && s.slug === it.currentStage && (s.status === 'active' || s.status === 'revising') ? 'quiet' : s.status);
 
 const STATUS_WORD: Record<StageStatus, string> = {
   pending: 'Not started',
@@ -95,6 +109,8 @@ const STATUS_WORD: Record<StageStatus, string> = {
   skipped: 'Skipped',
   excluded: 'Not in this plan',
 };
+
+const wordFor = (it: IntentView, s: StageView) => (look(it, s) === 'quiet' ? (it.quiet!.ended ? 'Stopped part-way' : 'No sign of activity') : STATUS_WORD[s.status]);
 
 const stageOf = (it: IntentView, slug?: string) => (slug ? it.stages.find((s) => s.slug === slug) : undefined);
 const readable = (a: Artifact) => a.kind === 'key' || a.kind === 'output';
@@ -115,28 +131,6 @@ function ring(done: number, planned: number, size = 'lg'): string {
   return `<div class="ring ring-${size}" role="img" aria-label="${done} of ${planned} stages done">
     <svg viewBox="0 0 100 100"><circle class="ring-bg" cx="50" cy="50" r="42"/><circle class="ring-fg" cx="50" cy="50" r="42" stroke-dasharray="${(frac * c).toFixed(1)} ${c.toFixed(1)}" transform="rotate(-90 50 50)"/></svg>
     <div class="ring-label"><b>${Math.round(frac * 100)}%</b><span>${done} of ${planned}</span></div></div>`;
-}
-
-/** The state of the workflow in one phrase, one title and one sentence. */
-function headline(it: IntentView, lead?: AttentionItem): { word: string; cls: string; title: string; sub: string; plain?: string; since?: number; sinceLabel?: string; stage?: StageView } {
-  const cur = stageOf(it, it.currentStage);
-  const stage = stageOf(it, lead?.stage) ?? cur;
-  const title = stage?.name ?? it.label;
-  if (it.status === 'creating') return { word: 'Being set up', cls: 'pending', title: it.label, sub: 'The workflow is being created.' };
-  if (it.status === 'complete') return { word: 'Workflow complete', cls: 'done', title: it.label, sub: `${it.done} stages finished.` };
-  if (it.status === 'archived') return { word: 'Archived', cls: 'pending', title: it.label, sub: 'This intent is no longer active.' };
-  if (it.status === 'parked') return { word: 'Parked', cls: 'awaiting', title, stage, sub: 'Paused on purpose. Resume it from the AI chat with /aidlc.', since: lead?.since, sinceLabel: 'parked' };
-  if (lead?.kind === 'approval') {
-    const what = lead.title.replace(/^Approve /, '');
-    return { word: 'Waiting for your approval', cls: 'awaiting', title: what.charAt(0).toUpperCase() + what.slice(1), stage, plain: stage?.plain, sub: 'The AI has stopped. Read the output, then approve it or ask for changes in the AI chat.', since: lead.since, sinceLabel: 'waiting' };
-  }
-  if (lead?.kind === 'ask') return { word: 'Waiting for your answer', cls: 'awaiting', title: lead.title, stage, sub: `Asked in ${stage?.name ?? 'this workflow'}. Answer in the AI chat.`, since: lead.since, sinceLabel: 'waiting' };
-  if (!cur) return { word: 'Running', cls: 'active', title, sub: it.nextAction ?? '' };
-  const running = cur.segments.find((g) => g.open && g.kind === 'work');
-  const clock = { stage: cur, plain: cur.plain, since: running?.from, sinceLabel: 'working' };
-  if (cur.status === 'revising') return { word: 'Being reworked', cls: 'revising', title, sub: `${cur.agent ?? 'The AI'} is changing this after feedback. Nothing needs you right now.`, ...clock };
-  if (cur.status === 'done') return { word: 'Approved, moving on', cls: 'done', title, stage: cur, plain: cur.plain, sub: it.nextStage ? `Next: ${stageOf(it, it.nextStage)?.name ?? it.nextStage}.` : '' };
-  return { word: 'AI is working', cls: 'active', title, sub: 'Nothing needs you right now.', ...clock };
 }
 
 /** Counts up by itself; see the one-second timer at the end of this file. */
@@ -164,7 +158,7 @@ function phaseRibbon(it: IntentView): string {
       const stages = p.stages.map((s) => stageOf(it, s)!).filter((s) => s.status !== 'excluded');
       const state = p.done === p.planned ? 'done' : stages.some((s) => ['active', 'awaiting', 'revising'].includes(s.status)) ? 'live' : p.done ? 'part' : 'todo';
       return `<div class="rib rib-${state}"><div class="rib-head"><b>${esc(p.name)}</b><span>${p.done}/${p.planned}</span></div>
-        <div class="pips">${stages.map((s) => `<button class="pip st-${s.status}" title="${esc(`${s.name}: ${STATUS_WORD[s.status]}`)}" ${act('stage', { stage: s.slug })}></button>`).join('')}</div></div>`;
+        <div class="pips">${stages.map((s) => `<button class="pip st-${look(it, s)}" title="${esc(`${s.name}: ${wordFor(it, s)}`)}" ${act('stage', { stage: s.slug })}></button>`).join('')}</div></div>`;
     })
     .join('')}</div>`;
 }
@@ -252,7 +246,7 @@ function sidebar(s: Snapshot): string {
       <button class="btn" ${act('command', { id: 'aidlcLens.presenter' })}>${icon('screen')} Present</button>
     </div>
     ${rest.length ? `<h3>${lead ? 'Also' : 'Needs you'}</h3>${rest.map(attentionCard).join('')}` : ''}
-    <p class="side-plain">${esc(h.plain ?? h.sub)}</p>
+    <p class="side-plain">${esc(it.quiet ? h.sub : (h.plain ?? h.sub))}</p>
     ${phaseRibbon(it)}
   </section>`;
 }
@@ -273,7 +267,7 @@ function overview(it: IntentView): string {
   return `<div class="grid2">
     <div class="col"><section class="card hero st-${h.cls}${flashing(h.stage?.slug)}">
       <div class="hero-main">
-        <span class="eyebrow">${statusIcon(h.cls as StageStatus)} ${esc(h.word)}</span>
+        <span class="eyebrow">${statusIcon(h.cls as Look)} ${esc(h.word)}</span>
         <h1${h.title.length > 60 ? ' class="long"' : ''}>${esc(h.title)}</h1>
         ${h.plain ? `<p class="lead">${esc(h.plain)}</p>` : ''}
         ${optionList(lead)}
@@ -301,6 +295,7 @@ function overview(it: IntentView): string {
     <section class="card"><h3>Latest decisions <button class="link" ${act('tab', { tab: 'decisions', filter: 'everything' })}>Everything</button></h3>${recent.length ? `<div class="feed compact">${recent.map(feedRow).join('')}</div>` : '<p class="muted">Nothing decided yet.</p>'}</section>
     <section class="card"><h3>Where the time went</h3>
       ${split(it)}
+      ${it.usage ? `<p class="spend">The AI wrote <b>${amount(it.usage.total.wrote)}</b> tokens${it.usage.total.usd ? `, costing about <b>${money(it.usage.total.usd)}</b>` : ''}. <button class="link" ${act('tab', { tab: 'timeline' })}>Details</button></p>` : ''}
       <div class="counts">
         ${count(it.totals.decisions, 'decision', 'decisions', 'decisions', 'all')}
         ${count(it.totals.outputs, 'output', 'outputs', 'outputs')}
@@ -312,11 +307,12 @@ function overview(it: IntentView): string {
 
 /** AI time against people time, as one bar. */
 function split(it: IntentView): string {
-  const { workMs, waitMs } = it.totals;
+  const { workMs, waitMs, idleMs } = it.totals;
   const total = workMs + waitMs;
-  if (!total) return '<p class="muted">Timings appear once a stage has started.</p>';
-  return `<div class="split"><i class="seg-work" data-p="${workMs / total}"></i><i class="seg-wait" data-p="${waitMs / total}"></i></div>
-    <div class="split-key"><span><i class="dot seg-work"></i> AI working <b>${dur(workMs)}</b></span><span><i class="dot seg-wait"></i> Waiting on people <b>${dur(waitMs)}</b></span></div>`;
+  if (!total && !idleMs) return '<p class="muted">Timings appear once a stage has started.</p>';
+  return `<div class="split"><i class="seg-work" data-p="${workMs / (total || 1)}"></i><i class="seg-wait" data-p="${waitMs / (total || 1)}"></i></div>
+    <div class="split-key"><span><i class="dot seg-work"></i> AI working <b>${dur(workMs)}</b></span><span><i class="dot seg-wait"></i> Waiting on people <b>${dur(waitMs)}</b></span></div>
+    ${idleMs >= 60_000 ? `<p class="muted idle">Left out: <b>${dur(idleMs)}</b> when the AI was not running or nothing was recorded.</p>` : ''}`;
 }
 
 /* ---------- presenter: one screen, readable from the back of the room ---------- */
@@ -336,9 +332,9 @@ function presenter(s: Snapshot, it: IntentView): string {
     <header class="show-top"><span><b>${esc(it.label)}</b> <span class="muted">${esc(s.rootName)}</span></span>
       <span class="show-tools"><span class="muted">${it.done} of ${it.planned} stages</span><button class="btn" ${act('presenter')} title="Esc">Exit presenter</button></span></header>
     <div class="show-body${fig ? ' with-figure' : ''}"><main class="show-main">
-      <div class="show-state${flashing(h.stage?.slug)}"><span class="show-word">${statusIcon(h.cls as StageStatus)} ${esc(h.word)}</span>${timer(h.since, h.sinceLabel)}</div>
+      <div class="show-state${flashing(h.stage?.slug)}"><span class="show-word">${statusIcon(h.cls as Look)} ${esc(h.word)}</span>${timer(h.since, h.sinceLabel)}</div>
       <h1${h.title.length > 60 ? ' class="long"' : ''}>${esc(h.title)}</h1>
-      ${optionList(lead) || (h.plain ? `<p class="show-plain">${esc(h.plain)}</p>` : '')}
+      ${optionList(lead) || (it.quiet || h.plain ? `<p class="show-plain">${esc(it.quiet ? h.sub : h.plain)}</p>` : '')}
       ${open ? `<div class="show-open"><span class="eyebrow">Still to answer${more > 0 ? ` · ${more} more in the file` : ''}</span><ul class="options">${open.points!.map((p) => `<li>${esc(p)}</li>`).join('')}</ul></div>` : ''}
       ${readButton(lead)}
     </main>
@@ -354,8 +350,9 @@ function stageCard(it: IntentView, s: StageView): string {
   const live = s.slug === it.currentStage && (it.status === 'running' || it.status === 'parked');
   const files = s.artifacts.filter(readable).length;
   const drawn = s.artifacts.reduce((n, a) => n + (a.diagrams?.length ?? 0), 0);
+  const as = look(it, s);
   const meta = [
-    s.agent,
+    as === 'quiet' ? wordFor(it, s) : s.agent,
     s.status === 'awaiting' && s.waitingSince ? `waiting ${dur(Math.max(0, now() - s.waitingSince))}` : s.workMs + s.waitMs > 0 ? dur(s.workMs + s.waitMs) : '',
   ].filter(Boolean);
   const many = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`;
@@ -365,8 +362,8 @@ function stageCard(it: IntentView, s: StageView): string {
     files ? `<i class="badge">${many(files, 'output')}</i>` : '',
     drawn ? `<i class="badge">${many(drawn, 'diagram')}</i>` : '',
   ].join('');
-  return `<button class="stage st-${s.status}${live ? ' live' : ''}${ui.stage === s.slug ? ' sel' : ''}${flashing(s.slug)}" ${act('stage', { stage: s.slug })}${live ? ' aria-current="step"' : ''}>
-    ${statusIcon(s.status)}
+  return `<button class="stage st-${as}${live ? ' live' : ''}${ui.stage === s.slug ? ' sel' : ''}${flashing(s.slug)}" ${act('stage', { stage: s.slug })}${live ? ' aria-current="step"' : ''}>
+    ${statusIcon(as)}
     <span class="stage-body">${live ? '<em class="here">You are here</em>' : ''}<b>${esc(s.name)}</b><span>${esc(meta.join(' · ') || STATUS_WORD[s.status])}</span>${badges ? `<span class="badges">${badges}</span>` : ''}</span>
   </button>`;
 }
@@ -394,30 +391,54 @@ function journey(it: IntentView): string {
 }
 
 function timeline(it: IntentView): string {
-  const rows = it.stages.filter((s) => s.segments.length && s.workMs + s.waitMs > 0);
+  const rows = it.stages.filter((s) => s.segments.length && s.workMs + s.waitMs + s.idleMs > 0);
   if (!rows.length) return `<div class="empty"><h2>No timings yet</h2><p>Timings come from the audit trail, which fills in as stages run.</p></div>`;
-  const spans = rows.flatMap((s) => s.segments.filter((g) => g.to > g.from));
-  const scale = timeScale(spans, -new Date().getTimezoneOffset());
+  const scale = timeScale(rows.flatMap((s) => axisSpans(s.segments)), -new Date().getTimezoneOffset());
   const days = scale.blocks.length && day(scale.blocks[0].from) !== day(scale.blocks[scale.blocks.length - 1].to);
   const label = (t: number) => (days ? `${new Date(t).toLocaleDateString([], { weekday: 'short' })} ${clock(t)}` : clock(t));
   const longest = rows.flatMap((s) => s.segments.filter((g) => g.kind === 'wait').map((g) => ({ s, g }))).sort((a, b) => b.g.to - b.g.from - (a.g.to - a.g.from))[0];
-  const axis = `<div class="tl-row tl-axis" aria-hidden="true"><span></span><span class="tl-bar">${scale.ticks.map((t) => `<em class="tick" data-x="${t.x}">${esc(label(t.at))}</em>`).join('')}${scale.gaps.map((g) => `<em class="gap" data-x="${g.x}" title="${esc(`${dur(g.ms)} with nothing happening is left out`)}">≈</em>`).join('')}</span><span></span></div>`;
+  const axis = `<div class="tl-row tl-axis" aria-hidden="true"><span></span><span class="tl-bar">${scale.ticks.map((t) => `<em class="tick" data-x="${t.x}">${esc(label(t.at))}</em>`).join('')}${scale.gaps.map((g) => `<em class="gap" data-x="${g.x}" title="${esc(`${dur(g.ms)} is left out here`)}">≈</em>`).join('')}</span><span></span></div>`;
   return `<section class="card">${split(it)}
       ${longest ? `<p class="longest">Longest wait for a person: <b>${dur(longest.g.to - longest.g.from)}</b> on <button class="link" ${act('stage', { stage: longest.s.slug })}>${esc(longest.s.name)}</button>${longest.g.open ? ', and still waiting' : `, from ${esc(label(longest.g.from))}`}.</p>` : ''}</section>
     <section class="card tl">${axis}${rows
       .map((s) => {
         const bars = s.segments
-          .filter((g) => g.to > g.from)
+          .filter((g) => g.to > g.from && g.kind !== 'idle')
           .map((g) => `<i class="seg-${g.kind}${g.open ? ' open' : ''}" data-x="${scale.x(g.from)}" data-p="${scale.x(g.to) - scale.x(g.from)}" title="${esc(`${g.kind === 'work' ? 'AI working' : 'Waiting on people'}: ${dur(g.to - g.from)} (${clock(g.from)} to ${g.open ? 'now' : clock(g.to)})`)}"></i>`)
           .join('');
         return `<button class="tl-row" ${act('stage', { stage: s.slug })}>
-          <span class="tl-name">${statusIcon(s.status)}<b>${esc(s.name)}</b></span>
+          <span class="tl-name">${statusIcon(look(it, s))}<b>${esc(s.name)}</b></span>
           <span class="tl-bar">${bars}</span>
           <span class="tl-num">${dur(s.workMs)}${s.waitMs ? ` <em>+ ${dur(s.waitMs)}</em>` : ''}</span>
         </button>`;
       })
       .join('')}</section>
-    <p class="muted small">Times are elapsed, taken from the audit trail. They include any time the session sat idle.${scale.gaps.length ? ' ≈ marks a long quiet spell, such as overnight, that is left off the axis.' : ''}</p>`;
+    <p class="muted small">Times come from the audit trail. Time after the AI's session ended, or more than 30 minutes with nothing recorded, is not counted as work.${scale.gaps.length ? ' ≈ marks a long stretch, such as overnight, that is left off the axis.' : ''}</p>
+    ${tokens(it)}`;
+}
+
+/** 950, 47.6k, 4.1M */
+const amount = (n: number) => (n < 1000 ? String(n) : n < 999_500 ? `${(n / 1000).toFixed(n < 99_950 ? 1 : 0)}k` : `${(n / 1e6).toFixed(1)}M`);
+const money = (usd: number) => (usd < 0.01 ? 'under $0.01' : `$${usd.toFixed(2)}`);
+
+/** What the workflow has used, by stage and by agent, from AI-DLC's own ledger. */
+function tokens(it: IntentView): string {
+  const u = it.usage;
+  if (!u) return '';
+  const priced = u.total.usd !== undefined;
+  const table = (label: string, rows: (TokenCount & { name: string })[]) => {
+    const most = Math.max(...rows.map((r) => r.wrote), 1);
+    return `<table class="units use"><thead><tr><th>${label}</th><th class="n">Written</th><th class="n">Read</th><th class="n">Re-read</th>${priced ? '<th class="n">About</th>' : ''}</tr></thead><tbody>${rows
+      .map((r) => `<tr><td><b>${esc(r.name)}</b><span class="use-bar"><i data-p="${r.wrote / most}"></i></span></td><td class="n">${amount(r.wrote)}</td><td class="n">${amount(r.read)}</td><td class="n">${amount(r.reread)}</td>${priced ? `<td class="n">${r.usd ? money(r.usd) : '–'}</td>` : ''}</tr>`)
+      .join('')}</tbody></table>`;
+  };
+  const stages = it.stages.filter((s) => u.stages[s.slug]).map((s) => ({ name: s.name, ...u.stages[s.slug] }));
+  return `<section class="card used"><h3>What the AI has used</h3>
+    <p class="use-total"><b>${amount(u.total.wrote)}</b> tokens written, <b>${amount(u.total.read)}</b> read${u.total.reread ? `, and ${amount(u.total.reread)} re-read from its cache` : ''}${priced ? `. About <b>${money(u.total.usd!)}</b>` : ''}.</p>
+    <div class="uses">${stages.length ? table('Stage', stages) : ''}${u.agents.length ? table('Agent', u.agents) : ''}</div>
+    <p class="muted small">A token is roughly three-quarters of a word. ${
+      priced ? `Costs are AI-DLC's estimates at list prices${u.unpriced.length ? `, and leave out ${esc(u.unpriced.join(', '))}, which it has no price for` : ''}. Your bill may differ.` : `No cost is shown because AI-DLC has no price for ${esc(u.unpriced.join(', ') || 'this model')}.`
+    }</p></section>`;
 }
 
 const FEED_ICON: Record<string, string> = { approved: 'done', rejected: 'revising', question: 'question', decision: 'star', skipped: 'skipped', review: 'file', parked: 'pause', workflow: 'pending', stage: 'active', unit: 'pending' };
@@ -494,7 +515,7 @@ function preview(it: IntentView, a?: Artifact): string {
   };
   const body = !p ? '<p class="muted">Loading…</p>' : p.error ? `<p class="muted">${esc(p.error)}</p>` : /\.(md|markdown)$/i.test(a.name) ? renderMarkdown(p.text ?? '', diagram) : `<pre><code>${esc(p.text)}</code></pre>`;
   return `<section class="card preview" aria-label="Preview of ${esc(a.name)}">
-    <header><div><b>${esc(a.name)}</b><span class="muted">${esc([stageOf(it, a.stage)?.name, a.kind === 'key' ? 'read this first' : '', `changed ${ago(a.mtime)}`].filter(Boolean).join(' · '))}</span></div>
+    <header><div><b>${esc(a.name)}</b>${reading?.path === a.path ? `<button class="link" ${act('back')}>Back to results for “${esc(reading.q)}”</button>` : ''}<span class="muted">${esc([stageOf(it, a.stage)?.name, a.kind === 'key' ? 'read this first' : '', `changed ${ago(a.mtime)}`].filter(Boolean).join(' · '))}</span></div>
       <button class="btn primary" ${act('open', { path: a.path, line: a.questions?.firstOpenLine })}>${icon('open')} Open</button></header>
     <div class="md" data-keep="${esc(a.path)}">${body}${p?.clipped ? '<p class="muted">This is the start of a long file. Open it to read the rest.</p>' : ''}</div></section>`;
 }
@@ -535,6 +556,65 @@ function outputs(it: IntentView): string {
             .join('')}</section>${preview(it, picked)}</div>`
         : `<div class="empty"><h2>${q ? 'No outputs match' : 'No outputs yet'}</h2><p>Documents appear here as each stage writes them.</p></div>`
     }`;
+}
+
+/* ---------- search ---------- */
+
+/** Asks the extension to look through the documents, once typing pauses. */
+function wantSearch(wait = 180) {
+  clearTimeout(searchTimer);
+  const q = ui.search.trim();
+  if (q.length >= 2) searchTimer = setTimeout(() => vscode.postMessage({ type: 'search', q }), wait);
+}
+
+function results(it: IntentView): string {
+  const q = ui.search.trim();
+  const words = q.toLowerCase().split(/\s+/);
+  const has = (...text: (string | undefined)[]) => {
+    const all = text.filter(Boolean).join(' ').toLowerCase();
+    return words.every((w) => all.includes(w));
+  };
+  const decided = it.feed.filter((x) => isDecision(x) && has(x.title, x.detail, x.who, ...(x.options ?? []))).reverse();
+  const stages = it.stages.filter((s) => s.status !== 'excluded' && has(s.name, s.plain, s.agent));
+  const files = new Map([...it.stages.flatMap((s) => s.artifacts), ...it.looseArtifacts].map((a) => [a.path, a]));
+  const ready = found?.q === q;
+  const docs = ready ? found!.hits.filter((h) => files.has(h.path)) : [];
+  const none = ready && !decided.length && !stages.length && !docs.length;
+  const n = docs.reduce((sum, d) => sum + d.total, 0);
+  return `<div class="results">
+    ${none ? `<div class="empty"><h2>Nothing found for “${esc(q)}”</h2><p>Search looks through this intent's documents, decisions and stages.</p></div>` : ''}
+    ${decided.length ? `<section class="card"><h3>Decisions and answers <span class="muted">${decided.length}</span></h3><div class="feed compact">${decided.slice(0, 12).map(feedRow).join('')}</div></section>` : ''}
+    ${
+      !ready
+        ? '<section class="card"><h3>Documents</h3><p class="muted">Searching…</p></section>'
+        : docs.length
+          ? `<section class="card"><h3>Documents <span class="muted">${n} line${n === 1 ? '' : 's'} in ${docs.length} file${docs.length === 1 ? '' : 's'}</span></h3>${docs
+              .map((d) => {
+                const a = files.get(d.path)!;
+                return `<div class="hit"><p>${icon(a.kind === 'key' ? 'star' : a.kind === 'questions' ? 'question' : 'file')}<b>${esc(a.name)}</b> <span class="muted">${esc([stageOf(it, a.stage)?.name, a.unit && `unit ${a.unit}`].filter(Boolean).join(' · '))}</span></p>
+                  ${d.matches.map((m) => `<button class="hit-line" ${act('hit', { path: d.path, line: m.line, text: m.text })}>${marked(m.text, q)}</button>`).join('')}
+                  ${d.total > d.matches.length ? `<span class="muted hit-more">and ${d.total - d.matches.length} more in this file</span>` : ''}</div>`;
+              })
+              .join('')}</section>`
+          : ''
+    }
+    ${stages.length ? `<section class="card"><h3>Stages <span class="muted">${stages.length}</span></h3>${stages.map((s) => `<button class="row" ${act('stage', { stage: s.slug })}>${statusIcon(look(it, s))}<span class="row-body"><b>${esc(s.name)}</b><span>${esc(s.plain ?? '')}</span></span></button>`).join('')}</section>` : ''}
+  </div>`;
+}
+
+/** Opens a document at a search result: beside the list if there is room, else in the editor. */
+function openHit(path: string, line: number, text: string) {
+  const it = snap?.intent;
+  const a = it && [...it.stages.flatMap((s) => s.artifacts), ...it.looseArtifacts].find((x) => x.path === path);
+  if (!a || !wide.matches) return vscode.postMessage({ type: 'open', path, line });
+  reading = { path, q: ui.search.trim(), text, scrolled: false };
+  ui.search = '';
+  ui.query = '';
+  ui.tab = 'outputs';
+  ui.file = path;
+  if (!readable(a) && !a.questions?.open) ui.showSupporting = true;
+  ui.groups[a.stage ?? '(checks)'] = true;
+  render();
 }
 
 /* ---------- guide ---------- */
@@ -593,7 +673,7 @@ function drawer(it: IntentView): string {
     <header><span class="eyebrow">${esc(s.phase)}${s.number ? ` · stage ${esc(s.number)}` : ''}${s.plugin ? ` · plugin ${esc(s.plugin)}` : ''}</span>
       <button class="x" ${act('close')} aria-label="Close">${icon('close')}</button>
       <h2>${esc(s.name)}</h2>
-      <span class="state st-${s.status}">${statusIcon(s.status)} ${esc(STATUS_WORD[s.status])}${s.status === 'awaiting' && s.waitingSince ? ` for ${dur(Math.max(0, now() - s.waitingSince))}` : ''}</span>
+      <span class="state st-${look(it, s)}">${statusIcon(look(it, s))} ${esc(wordFor(it, s))}${s.status === 'awaiting' && s.waitingSince ? ` for ${dur(Math.max(0, now() - s.waitingSince))}` : ''}</span>
     </header>
     ${s.plain ? `<p class="lead">${esc(s.plain)}</p>` : ''}
     ${s.skipReason ? `<p class="note">Not in this plan: ${esc(s.skipReason)}</p>` : ''}
@@ -611,6 +691,8 @@ function drawer(it: IntentView): string {
       ${fact('Started', s.startedAt ? `${esc(new Date(s.startedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }))}` : '')}
       ${fact('AI working', s.workMs ? dur(s.workMs) : '')}
       ${fact('Waiting on people', s.waitMs ? dur(s.waitMs) : '')}
+      ${fact('Not running', s.idleMs >= 60_000 ? dur(s.idleMs) : '')}
+      ${fact('Tokens', it.usage?.stages[s.slug] ? `${amount(it.usage.stages[s.slug].wrote)} written, ${amount(it.usage.stages[s.slug].read)} read${it.usage.stages[s.slug].usd ? `, about ${money(it.usage.stages[s.slug].usd!)}` : ''}` : '')}
       ${fact('Sent back', s.revisions ? `${s.revisions}×` : '')}
       ${fact('Automatic checks', s.checks ? `${s.checks.passed} passed${s.checks.failed ? `, ${s.checks.failed} failed` : ''}` : '')}
       ${fact('Builds on', needsList.map(link).join(', '))}
@@ -702,7 +784,8 @@ function dashboard(s: Snapshot): string {
     ['outputs', 'Outputs', it.totals.outputs || undefined],
     ['guide', 'Guide'],
   ];
-  const body = ({ overview, journey, diagrams, timeline, decisions, outputs, guide }[ui.tab] ?? overview)(it);
+  const searching = ui.search.trim().length >= 2;
+  const body = searching ? results(it) : ({ overview, journey, diagrams, timeline, decisions, outputs, guide }[ui.tab] ?? overview)(it);
   return `${banner(s)}
   <header class="top">
     <div class="top-title">
@@ -712,12 +795,13 @@ function dashboard(s: Snapshot): string {
       <div class="chips">${chip(it.scope && `${it.plan ?? titleFromSlug(it.scope)} plan`)}${chip(it.projectType)}${chip(it.depth && `${it.depth} depth`)}${chip(it.startedAt ? `Started ${ago(it.startedAt)}` : '')}${chip(`${it.done} of ${it.planned} stages`)}</div>
     </div>
     <div class="top-actions">
-      ${s.intents.length > 1 ? `<select data-select="intent" aria-label="Intent">${s.intents.map((i) => `<option value="${esc(i.dirName)}" ${i.dirName === it.dirName ? 'selected' : ''}>${esc(i.label)}${i.active ? ' (active)' : ''} · ${esc(i.waiting ? 'waiting' : i.status)}</option>`).join('')}</select>` : ''}
+      <label class="find">${icon('search')}<input class="search" type="search" placeholder="Search everything" value="${esc(ui.search)}" data-input="search" aria-label="Search documents, decisions and stages" title="Search (press /)"></label>
+      ${s.intents.length > 1 ? `<select data-select="intent" aria-label="Intent">${s.intents.map((i) => `<option value="${esc(i.dirName)}" ${i.dirName === it.dirName ? 'selected' : ''}>${esc(i.label)}${i.active ? ' (active)' : ''} · ${esc(i.waiting ? 'waiting' : i.quiet ? 'stopped' : i.status)}</option>`).join('')}</select>` : ''}
       <button class="btn" ${act('presenter')} title="One big screen for the room">${icon('screen')} Presenter</button>
     </div>
   </header>
-  <nav class="tabs" role="tablist">${tabs.map(([id, label, n]) => `<button role="tab" aria-selected="${ui.tab === id}" class="tab${ui.tab === id ? ' on' : ''}" ${act('tab', { tab: id })}>${esc(label)}${n ? `<i${id === 'overview' ? ' class="hot"' : ''}>${n}</i>` : ''}</button>`).join('')}</nav>
-  <main class="tabbody tab-${ui.tab}">${body}</main>
+  <nav class="tabs" role="tablist">${tabs.map(([id, label, n]) => `<button role="tab" aria-selected="${!searching && ui.tab === id}" class="tab${!searching && ui.tab === id ? ' on' : ''}" ${act('tab', { tab: id })}>${esc(label)}${n ? `<i${id === 'overview' ? ' class="hot"' : ''}>${n}</i>` : ''}</button>`).join('')}</nav>
+  <main class="tabbody tab-${searching ? 'results' : ui.tab}">${body}</main>
   ${side}`;
 }
 
@@ -753,6 +837,12 @@ function render(keepFocus = false) {
   if (d) d.scrollTop = drawerScroll;
   const pane = root.querySelector<HTMLElement>('[data-keep]');
   if (pane && keep && pane.dataset.keep === keep.id) pane.scrollTop = keep.top;
+  if (pane && reading?.path === pane.dataset.keep && previews.has(reading!.path)) {
+    const hit = markIn(pane, reading!.q, reading!.text);
+    hit?.classList.add('found');
+    if (hit && !reading!.scrolled) hit.scrollIntoView({ block: 'center' });
+    reading!.scrolled = true;
+  }
   if (was) buttonFor(was)?.focus({ preventScroll: true });
   if (ui.viewer && !root.querySelector('.viewer')?.contains(document.activeElement)) root.querySelector<HTMLElement>('.viewer [data-act="shut"]')?.focus({ preventScroll: true });
   if (focused?.dataset.input) {
@@ -772,6 +862,8 @@ root.addEventListener('click', (e) => {
       ui.tab = d.tab as Tab;
       if (d.filter) ui.filter = d.filter;
       ui.stage = undefined;
+      ui.search = '';
+      reading = undefined;
       break;
     case 'stage':
       if (!d.stage) return;
@@ -811,6 +903,14 @@ root.addEventListener('click', (e) => {
     case 'file':
       if (!wide.matches) return vscode.postMessage({ type: 'open', path: d.path, line: d.line ? Number(d.line) : undefined });
       ui.file = d.path;
+      reading = undefined;
+      break;
+    case 'hit':
+      return openHit(d.path!, Number(d.line), d.text ?? '');
+    case 'back':
+      ui.search = reading?.q ?? '';
+      reading = undefined;
+      wantSearch(0);
       break;
     case 'open':
       return vscode.postMessage({ type: 'open', path: d.path, line: d.line ? Number(d.line) : undefined });
@@ -835,6 +935,12 @@ root.addEventListener('input', (e) => {
   if (el.dataset.input === 'query') {
     ui.query = el.value;
     render(true);
+  } else if (el.dataset.input === 'search') {
+    ui.search = el.value;
+    ui.stage = undefined;
+    reading = undefined;
+    wantSearch();
+    render(true);
   }
 });
 function shut() {
@@ -856,11 +962,16 @@ document.addEventListener('keydown', (e) => {
   const typing = e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement;
   if (e.key === 'Escape') {
     if (ui.viewer) return shut();
-    if (!ui.stage && !ui.presenter) return;
+    if (!ui.stage && !ui.presenter && !ui.search) return;
     if (ui.stage) ui.stage = undefined;
+    else if (ui.search) ui.search = '';
     else ui.presenter = false;
     render();
   } else if (typing) return;
+  else if (e.key === '/' && !ui.viewer && !ui.presenter && mode === 'dashboard') {
+    e.preventDefault();
+    root.querySelector<HTMLInputElement>('[data-input="search"]')?.focus();
+  }
   else if (ui.viewer) {
     if (e.key === 'ArrowLeft') step(-1);
     else if (e.key === 'ArrowRight') step(1);
@@ -880,7 +991,7 @@ document.addEventListener('keydown', (e) => {
 listen(root);
 
 window.addEventListener('message', (e: MessageEvent) => {
-  const m = e.data as { type: string; snap?: Snapshot; mode?: typeof mode; presenter?: boolean; stage?: string; tab?: Tab; path?: string; text?: string; clipped?: boolean; error?: string };
+  const m = e.data as { type: string; snap?: Snapshot; mode?: typeof mode; presenter?: boolean; stage?: string; tab?: Tab; path?: string; text?: string; clipped?: boolean; error?: string; q?: string; hits?: FileHit[] };
   if (m.type === 'snapshot' && m.snap) {
     const first = !snap;
     const changedIntent = snap?.intent?.dirName !== m.snap.intent?.dirName;
@@ -899,7 +1010,12 @@ window.addEventListener('message', (e: MessageEvent) => {
       if (voice.textContent !== said) voice.textContent = said;
     }
     if (m.mode) mode = m.mode;
-    if (changedIntent) ui.file = ui.viewer = undefined;
+    if (changedIntent) {
+      ui.file = ui.viewer = found = reading = undefined;
+      ui.search = '';
+    }
+    // The documents may have changed under a search that is still on screen.
+    if (ui.search) wantSearch();
     if (changedIntent && snap.intent && !stageOf(snap.intent, ui.stage)) ui.stage = undefined;
     // Don't close a dropdown the user has open; the next update will catch up.
     if (!first && document.activeElement instanceof HTMLSelectElement) return;
@@ -907,6 +1023,9 @@ window.addEventListener('message', (e: MessageEvent) => {
   } else if (m.type === 'preview' && m.path) {
     previews.set(m.path, { text: m.text, clipped: m.clipped, error: m.error });
     if (ui.tab === 'outputs' && ui.file === m.path) render(true);
+  } else if (m.type === 'results' && typeof m.q === 'string') {
+    found = { q: m.q, hits: m.hits ?? [] };
+    if (ui.search.trim() === m.q) render(true);
   } else if (m.type === 'show') {
     if (m.presenter !== undefined) ui.presenter = m.presenter;
     if (m.tab) ui.tab = m.tab;

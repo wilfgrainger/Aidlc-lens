@@ -62,7 +62,8 @@ export interface Artifact {
 }
 
 export interface Segment {
-  kind: 'work' | 'wait';
+  /** 'idle': the AI was meant to be working, but nothing was recorded or its session had ended. */
+  kind: 'work' | 'wait' | 'idle';
   from: number;
   to: number;
   open: boolean;
@@ -77,6 +78,7 @@ export interface StageView extends StageDef {
   segments: Segment[];
   workMs: number;
   waitMs: number;
+  idleMs: number;
   revisions: number;
   waitingSince?: number;
   lastFeedback?: string;
@@ -138,6 +140,24 @@ export interface FeedItem {
   routine?: boolean;
 }
 
+export interface TokenCount {
+  /** Text sent to the AI for the first time. */
+  read: number;
+  /** The same text sent again from the cache, which costs far less. */
+  reread: number;
+  wrote: number;
+  /** Missing when AI-DLC has no price for the model. */
+  usd?: number;
+}
+export interface Usage {
+  total: TokenCount;
+  stages: Record<string, TokenCount>;
+  agents: (TokenCount & { name: string })[];
+  models: (TokenCount & { name: string })[];
+  /** Models with no price, so any cost shown leaves them out. */
+  unpriced: string[];
+}
+
 export interface UnitRow {
   unit: string;
   owner?: string;
@@ -155,6 +175,8 @@ export interface IntentSummary {
   planned: number;
   currentStage?: string;
   waiting: boolean;
+  /** The workflow says it is running, but the AI has shown no sign of life since this moment. */
+  quiet?: { since: number; ended: boolean };
   updatedAt?: number;
 }
 
@@ -178,7 +200,8 @@ export interface IntentView extends IntentSummary {
   attention: AttentionItem[];
   feed: FeedItem[];
   units: UnitRow[];
-  totals: { workMs: number; waitMs: number; revisions: number; decisions: number; outputs: number };
+  totals: { workMs: number; waitMs: number; idleMs: number; revisions: number; decisions: number; outputs: number };
+  usage?: Usage;
   /** Outputs not tied to a stage (phase checks and the like). */
   looseArtifacts: Artifact[];
   auditShards: number;

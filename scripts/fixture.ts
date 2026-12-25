@@ -136,6 +136,29 @@ export function makeFixture(root: string) {
     ], null, 2),
   );
 
+  // The amounts are invented, in the shape AI-DLC keeps under Claude Code.
+  const use = (input: number, output: number, cacheRead: number, usd: number) => ({ tokens: { input, output, cacheCreate5m: 0, cacheCreate1h: 0, cacheRead }, usd });
+  const byStage: Record<string, [number, number, number, number]> = {
+    'intent-capture': [61_000, 14_200, 1_100_000, 0.55], feasibility: [48_000, 11_900, 900_000, 0.45], 'scope-definition': [52_000, 15_600, 1_300_000, 0.6],
+    'reverse-engineering': [212_000, 38_400, 3_800_000, 1.95], 'practices-discovery': [44_000, 8_300, 700_000, 0.35], 'requirements-analysis': [71_000, 22_800, 1_900_000, 0.82],
+    'user-stories': [58_000, 19_700, 1_500_000, 0.68], 'domain-design': [139_000, 41_100, 3_300_000, 1.74],
+  };
+  const sum = Object.values(byStage).reduce((a, b) => a.map((n, i) => n + b[i]) as typeof b, [0, 0, 0, 0]);
+  write(
+    path.join(root, 'aidlc/.aidlc-engine/sessions/usage-ledger.json'),
+    JSON.stringify({
+      schemaVersion: 3,
+      workflows: {
+        'intent:5d0c1f6e-0f5b-4a0e-9a53-6b1c2f7a9e01': {
+          totals: use(...sum),
+          byStage: Object.fromEntries(Object.entries(byStage).map(([k, v]) => [k, { totals: use(...v) }])),
+          byModel: { 'example-model': use(...sum) },
+          byAgent: { main: use(262_000, 81_300, 9_100_000, 3.62), 'aidlc-developer-agent': use(212_000, 38_400, 2_900_000, 1.71), 'aidlc-architecture-reviewer-agent': use(119_000, 27_500, 1_400_000, 1.02), 'aidlc-product-lead-agent': use(92_000, 24_800, 1_100_000, 0.79) },
+        },
+      },
+    }),
+  );
+
   /* ---- Intent 1: live, waiting for approval on domain design ---- */
   const a = path.join(intents, '261222-target-architecture');
   const x = 'x';
@@ -252,5 +275,5 @@ export function makeFixture(root: string) {
   const c = path.join(intents, '261220-reporting-poc');
   write(path.join(c, 'project-description.json'), JSON.stringify('Can we serve weekly stock reports from the read replica?'));
   write(path.join(c, 'aidlc-state.md'), stateFile({ project: 'inventory-service', scope: 'poc', marks: { 'workspace-scaffold': x, 'workspace-detection': x, 'state-init': x, 'intent-capture': x, 'reverse-engineering': x, 'requirements-analysis': '-' }, current: 'requirements-analysis', next: 'code-generation', status: 'Running', phase: 'INCEPTION', agent: 'aidlc-product-agent', updated: -2000, extra: `- **Parked**: ${at(-2000)}\n- **Parked At Stage**: requirements-analysis\n- **Parked By**: person\n`, phases: { Initialization: 'Verified', Ideation: 'Verified', Inception: 'Active', Construction: 'Pending' } }));
-  write(path.join(c, 'audit/devbox-4f2a.md'), audit([[-2100, 'Workflow Start', 'WORKFLOW_STARTED', { Scope: 'poc', Request: 'Can we serve weekly stock reports from the read replica?' }], [-2050, 'Stage Start', 'STAGE_STARTED', S('requirements-analysis', 'product')], [-2000, 'Workflow Parked', 'WORKFLOW_PARKED', { Stage: 'requirements-analysis' }]]));
+  write(path.join(c, 'audit/devbox-4f2a.md'), audit([[-2100, 'Workflow Start', 'WORKFLOW_STARTED', { Scope: 'poc', Request: 'Can we serve weekly stock reports from the read replica?' }], [-2050, 'Stage Start', 'STAGE_STARTED', S('requirements-analysis', 'product')], [-2026, 'Artifact Created', 'ARTIFACT_CREATED', { Stage: 'requirements-analysis' }], [-2000, 'Workflow Parked', 'WORKFLOW_PARKED', { Stage: 'requirements-analysis' }]]));
 }

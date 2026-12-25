@@ -8,7 +8,7 @@ AI-DLC runs in your AI chat. Lens sits beside it and answers five questions at a
 - **What needs me?** Approvals that are waiting (and for how long), the questions the AI is asking, and work that was sent back.
 - **What has been written?** Every output, with the one to read first marked.
 - **What does it look like?** The diagrams the AI has drawn, big enough for a room, and what has changed in them.
-- **What did we decide?** Every answer, choice, approval and rejection, in order.
+- **What did we decide?** Every answer, choice, approval and rejection, in order, with a search across everything.
 
 ![AI-DLC Lens in VS Code](docs/in-vscode.png)
 
@@ -42,9 +42,10 @@ No AI-DLC project to hand? Run **AI-DLC Lens: Show Demo Data** from the Command 
 | **Dashboard: Now** | The big picture on one screen |
 | **Dashboard: Diagrams** | Every diagram the AI has written, drawn. Zoom, trace what connects to what, and compare with the version last reviewed |
 | **Dashboard: Journey** | Every stage in every phase. Click a stage for its outputs, timings and history |
-| **Dashboard: Timeline** | Time the AI spent working against time spent waiting on people, on a clock axis, with the longest wait |
+| **Dashboard: Timeline** | Time the AI spent working against time spent waiting on people, on a clock axis, with the longest wait. Below it, tokens used by stage and agent, and AI-DLC's cost estimate |
 | **Dashboard: Decisions** | The decision log. **Copy as Markdown** puts it on your clipboard for meeting notes |
 | **Dashboard: Outputs** | Every document, searchable, with a preview beside the list and diagrams drawn in it |
+| **Search** (press **/**) | Finds text in every document, decision and stage, and takes you to the line |
 | **Dashboard: Guide** | AI-DLC explained in plain English, for people new to it |
 | **Presenter mode** | One full screen for the room: what is happening, the question and its options, how long it has been waiting, and the architecture. **D** enlarges the diagram |
 
@@ -63,7 +64,7 @@ A notification appears when a stage starts waiting for approval. Turn it off wit
 AI-DLC writes its architecture and design diagrams as Mermaid text inside Markdown. Lens draws them.
 
 - Click a diagram to fill the screen. Drag to pan, scroll or pinch to zoom, and click a box to trace its connections.
-- When a diagram changes after a stage has stopped for review, **Before / Now** shows what was added and removed. This is remembered until VS Code reloads.
+- When a diagram changes after a stage has stopped for review, **Before / Now** shows what was added and removed. This lasts for a day, and survives closing VS Code. It is kept in VS Code's own storage, not in your project.
 - If a diagram has a small punctuation slip, Lens tidies it on screen so it can be drawn, and says so. The file is not changed. If it cannot be drawn, you see why, and the source.
 - Diagrams are drawn on your computer by the bundled [Mermaid](https://mermaid.js.org) library. Lens makes no network requests. Licences are in `dist/THIRD-PARTY-NOTICES.txt` inside the extension.
 
@@ -78,7 +79,9 @@ Lens only reads the files AI-DLC keeps under `aidlc/`. It never creates, edits o
 ## Good to know
 
 - Lens reads the `aidlc/spaces/…` records that AI-DLC 2.x writes. It does not read an `aidlc-docs/` folder.
-- Timings and the decision log come from the audit trail (`aidlc/spaces/<space>/intents/<intent>/audit/`). Times are elapsed and include any time the session sat idle.
+- Timings and the decision log come from the audit trail (`aidlc/spaces/<space>/intents/<intent>/audit/`).
+- Time does not count as AI work once the AI's session has ended, or when nothing has been recorded for more than 30 minutes. Lens says "The AI has stopped" or "No sign of activity" instead, and shows how much time it left out. An approval left overnight still counts as waiting on people.
+- Token use comes from the ledger AI-DLC keeps when it runs under Claude Code. Other harnesses don't write one. Costs are AI-DLC's own estimates at list prices, and no cost is shown for a model it has no price for.
 - The stage list is read from the project's own `stage-graph.json`, so plugins and custom plans show correctly. If that file is missing, Lens falls back to a built-in list for AI-DLC 2.12.
 - Works with any AI-DLC harness that keeps the standard `aidlc/` records (Claude Code, Kiro, Codex, Cursor, Copilot, opencode). Tested against a real AI-DLC 2.12 workflow in Claude Code; the other harnesses share the same record format but have not been tried.
 - The plain-English stage descriptions are Lens's own summaries, written for people new to AI-DLC.

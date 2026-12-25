@@ -7,7 +7,7 @@ import { makeFixture } from '../scripts/fixture';
 import { isDecision, notChosen } from '../src/core/build';
 import { diagramKind, DiagramMemory, drawDiagram, ends, findDiagrams, onlyIn, tidyLine, unstyled } from '../src/core/diagrams';
 import { loadSnapshot } from '../src/core/scan';
-import { timeScale } from '../src/core/timescale';
+import { axisSpans, timeScale } from '../src/core/timescale';
 import type { FeedItem, IntentView } from '../src/core/types';
 
 const block = (source: string) => '```mermaid\n' + source + '\n```\n';
@@ -96,6 +96,25 @@ describe('what changed since the room last saw it', () => {
     expect(see('done', 'second')).toBe('first');
     expect(see('revising', 'second again')).toBe('second');
   });
+  it('remembers across a reload of VS Code, until the change is a day old', () => {
+    const first = new DiagramMemory();
+    const HOUR = 3_600_000;
+    first.apply(view('awaiting', 'first'), 0);
+    first.apply(view('awaiting', 'second'), HOUR);
+    const saved = JSON.parse(JSON.stringify(first.save()));
+    const after = (now: number, source = 'second') => {
+      const v = view('awaiting', source);
+      new DiagramMemory(saved).apply(v, now);
+      return v.stages[0].artifacts[0].diagrams![0].previous;
+    };
+    expect(after(2 * HOUR)).toBe('first');
+    expect(after(30 * HOUR)).toBeUndefined();
+    // What people last saw is kept for longer, so a later change is still noticed.
+    expect(after(30 * HOUR, 'third')).toBe('second');
+  });
+  it('starts afresh from anything unreadable', () => {
+    for (const junk of [undefined, null, 'x', [1], { a: 1 }]) expect(() => new DiagramMemory(junk).apply(view('awaiting', 'x'), 0)).not.toThrow();
+  });
   it('matches boxes by name, whatever their spacing', () => {
     expect(onlyIn([{ id: 'o', label: 'Order Service' }, { id: 'r', label: 'Reporting' }], [{ id: 'x', label: 'order-service' }])).toEqual([{ id: 'r', label: 'Reporting' }]);
     expect(['e:Orders>Stock', 'm:U>L#2', 'rel:u->s', 'e:[*]start>Draft', 'n:A'].map(ends)).toEqual([['Orders', 'Stock'], ['U', 'L'], ['u', 's'], ['[*]start', 'Draft'], undefined]);
@@ -132,4 +151,20 @@ describe('decisions', () => {
     expect(isDecision(item({ kind: 'review' }))).toBe(false);
     expect(isDecision(item({}))).toBe(true);
   });
+});
+
+it('leaves the middle of an overnight wait off the axis, so the work can still be seen', () => {
+  const MIN = 60_000;
+  const segments = [
+    { kind: 'work' as const, from: 0, to: 20 * MIN, open: false },
+    { kind: 'wait' as const, from: 20 * MIN, to: 2900 * MIN, open: false },
+    { kind: 'work' as const, from: 2900 * MIN, to: 2920 * MIN, open: false },
+    { kind: 'idle' as const, from: 2920 * MIN, to: 9000 * MIN, open: true },
+  ];
+  const scale = timeScale(axisSpans(segments));
+  expect(scale.gaps).toHaveLength(1);
+  expect(scale.x(20 * MIN)).toBeGreaterThan(0.25);
+  expect(scale.x(2900 * MIN)).toBeGreaterThan(scale.x(20 * MIN));
+  // A wait short enough to matter stays whole.
+  expect(axisSpans([{ kind: 'wait', from: 0, to: 40 * MIN, open: false }])).toHaveLength(1);
 });

@@ -133,14 +133,35 @@ export async function drawDiagram(render: (source: string) => Promise<{ svg: str
 
 /* ---------- what changed since the room last saw it ---------- */
 
+interface Shown {
+  source: string;
+  before?: string;
+  at: number;
+}
+const DAY = 24 * 3_600_000;
+
 /**
  * Remembers each diagram as it stood when a stage last stopped for people. If the AI then changes it, the old version
  * is attached as `previous`. Versions written and rewritten while the AI was still working are not worth showing.
  */
 export class DiagramMemory {
-  private readonly shown = new Map<string, { source: string; before?: string }>();
+  private readonly shown = new Map<string, Shown>();
 
-  apply(intent?: IntentView): void {
+  /** Takes back what `save` gave out. Anything unreadable is ignored. */
+  constructor(saved?: unknown) {
+    if (!Array.isArray(saved)) return;
+    for (const row of saved) {
+      const [key, m] = Array.isArray(row) ? row : [];
+      if (typeof key === 'string' && typeof m?.source === 'string' && typeof m.at === 'number') this.shown.set(key, { source: m.source, at: m.at, before: typeof m.before === 'string' ? m.before : undefined });
+    }
+  }
+
+  /** Plain data to keep between sessions, the most recently changed kept first. */
+  save(): [string, Shown][] {
+    return [...this.shown].filter(([, m]) => m.source.length < 50_000).sort((a, b) => b[1].at - a[1].at).slice(0, 200);
+  }
+
+  apply(intent?: IntentView, now = Date.now()): void {
     if (!intent) return;
     for (const s of intent.stages) {
       const stopped = s.status === 'awaiting' || s.status === 'done';
@@ -148,11 +169,13 @@ export class DiagramMemory {
         for (const d of a.diagrams ?? []) {
           const key = `${a.path}|${d.title}`;
           const m = this.shown.get(key);
+          // After a day a change is old news, though what people last saw still counts.
+          const before = m && now - m.at < DAY ? m.before : undefined;
           if (stopped) {
-            if (!m) this.shown.set(key, { source: d.source });
-            else if (m.source !== d.source) this.shown.set(key, { source: d.source, before: m.source });
-            d.previous = this.shown.get(key)!.before;
-          } else if (m) d.previous = m.source !== d.source ? m.source : m.before;
+            if (!m) this.shown.set(key, { source: d.source, at: now });
+            else if (m.source !== d.source) this.shown.set(key, { source: d.source, before: m.source, at: now });
+            d.previous = m && m.source !== d.source ? m.source : before;
+          } else if (m) d.previous = m.source !== d.source ? m.source : before;
           if (d.previous === d.source) d.previous = undefined;
         }
       }

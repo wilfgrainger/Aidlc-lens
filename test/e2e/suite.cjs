@@ -56,6 +56,16 @@ exports.run = async () => {
   fs.rmSync(outside);
   log('previews an output, and refuses files outside the workspace');
 
+  const hits = await api.search('EVENT bus');
+  assert.deepStrictEqual(hits.map((h) => path.basename(h.path)), ['decisions.md', 'domain-design-questions.md']);
+  assert.match(hits[0].matches[0].text, /event bus/);
+  assert.deepStrictEqual(await api.search('x'), []);
+  log('searches the text of the documents');
+
+  assert.strictEqual(it.usage.total.wrote, 172000);
+  assert.strictEqual(it.quiet, undefined);
+  log('reads token use');
+
   await vscode.commands.executeCommand('aidlcLens.copyDecisions');
   assert.match(await vscode.env.clipboard.readText(), /# Decision log: Target Architecture[\s\S]*Scope Definition sent back/);
   log('copies the decision log');

@@ -3,7 +3,8 @@ import * as path from 'node:path';
 import { buildIntent, type RawFile, type RawIntent } from './build';
 import { BUILT_IN_STAGES, stagesFromGraph } from './catalog';
 import { findDiagrams } from './diagrams';
-import { countQuestions, mergeAudit, parseAudit, parseRegistry, parseState, registryMatches, type RegistryEntry } from './parse';
+import { countQuestions, mergeAudit, parseAudit, parseRegistry, parseState, parseTime, registryMatches, type RegistryEntry } from './parse';
+import { parseUsage } from './usage';
 import type { Diagram, HealthRow, IntentSummary, IntentView, Snapshot, StageDef } from './types';
 
 /**
@@ -16,7 +17,7 @@ const SPACE_NAME = /^[a-z][a-z0-9-]*$/;
 const MAX_FILES = 3000;
 const MAX_TEXT = 4 * 1024 * 1024;
 
-async function readText(file: string, max = MAX_TEXT): Promise<string | undefined> {
+export async function readText(file: string, max = MAX_TEXT): Promise<string | undefined> {
   try {
     const stat = await fs.stat(file);
     if (!stat.isFile() || stat.size > max) return undefined;
@@ -154,6 +155,24 @@ async function readAudit(recordDir: string) {
   return { events: mergeAudit(lists), shards };
 }
 
+/**
+ * When the framework's hooks last ran for this intent. Each one writes the time into a small file, so this holds
+ * even if the project has been copied. `session-end` is left out: it marks the AI stopping, not working.
+ */
+async function lastHeartbeat(recordDir: string): Promise<number | undefined> {
+  const engine = path.join(recordDir, '.aidlc-engine');
+  const beats = path.join(engine, 'hooks-health');
+  let names: string[] = [];
+  try {
+    names = (await fs.readdir(beats)).filter((n) => n.endsWith('.last') && n !== 'session-end.last');
+  } catch {
+    /* not every version or harness keeps these */
+  }
+  const texts = await Promise.all([path.join(engine, 'engine-touch'), ...names.map((n) => path.join(beats, n))].map((f) => readText(f, 1024)));
+  const times = texts.map((t) => parseTime(t?.trim())).filter((t): t is number => t !== undefined);
+  return times.length ? Math.max(...times) : undefined;
+}
+
 async function codeKnowledge(root: string, spaceDir: string): Promise<RawFile[]> {
   const out: RawFile[] = [];
   const base = path.join(spaceDir, 'codekb');
@@ -222,6 +241,8 @@ export async function loadSnapshot(root: string, opts: LoadOptions = {}): Promis
   const cursor = (await readText(path.join(intentsDir, 'active-intent'), 1024))?.trim();
   const { stages: catalog, source } = await loadStages(root, harness);
   const kb = await codeKnowledge(root, spaceDir);
+  // The second is where earlier versions kept it.
+  const ledger = (await readJson(path.join(aidlc, '.aidlc-engine', 'sessions', 'usage-ledger.json'))) ?? (await readJson(path.join(aidlc, '.aidlc-sessions', 'usage-ledger.json')));
 
   const views: IntentView[] = [];
   for (const dirName of recordNames) {
@@ -243,9 +264,10 @@ export async function loadSnapshot(root: string, opts: LoadOptions = {}): Promis
       request: typeof described === 'string' && described.trim() ? described.trim() : events.find((e) => e.event === 'WORKFLOW_STARTED')?.fields['Request'] || undefined,
       registryStatus: entry?.status,
       registryScope: entry?.scope,
+      touchedAt: await lastHeartbeat(recordDir),
       active: false,
     };
-    views.push(buildIntent(raw, catalog, now));
+    views.push({ ...buildIntent(raw, catalog, now), usage: parseUsage(ledger, entry?.uuid) });
   }
 
   // The framework's rule: the cursor if it names a real record, else the only non-archived record.
@@ -266,6 +288,7 @@ export async function loadSnapshot(root: string, opts: LoadOptions = {}): Promis
     planned: v.planned,
     currentStage: v.currentStage,
     waiting: v.waiting,
+    quiet: v.quiet,
     updatedAt: v.updatedAt,
   }));
 

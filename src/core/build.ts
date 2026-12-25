@@ -1,3 +1,4 @@
+import { quietSpells, type Sign, withoutQuiet } from './activity';
 import { agentLabel, phaseName, PHASES, titleFromSlug } from './catalog';
 import type { AuditEvent, ParsedState } from './parse';
 import { parseTime } from './parse';
@@ -40,6 +41,8 @@ export interface RawIntent {
   request?: string;
   registryStatus?: string;
   registryScope?: string;
+  /** When the framework's own hooks last ran. Newer than the audit trail during a long step. */
+  touchedAt?: number;
   active: boolean;
 }
 
@@ -343,6 +346,15 @@ export function buildIntent(raw: RawIntent, catalog: StageDef[], now: number): I
     if (last?.open) last.to = Math.max(openEnd, last.from);
   }
 
+  /* ----- take out the time when nothing was happening ----- */
+  const signs: Sign[] = events.map((e) => ({ at: e.at, ended: e.event === 'SESSION_ENDED' }));
+  const lastSign = signs[signs.length - 1];
+  // The framework writes a heartbeat as a session closes, so one that close to the end is not new activity.
+  if (raw.touchedAt && raw.touchedAt <= openEnd && lastSign && raw.touchedAt > lastSign.at + (lastSign.ended ? 60_000 : 0)) signs.push({ at: raw.touchedAt });
+  const spells = quietSpells(signs, openEnd);
+  for (const tm of timing.values()) tm.segments = withoutQuiet(tm.segments, spells);
+  const lastSpell = spells[spells.length - 1];
+
   /* ----- files on disk ----- */
   const byStage = new Map<string, Artifact[]>();
   const loose: Artifact[] = [];
@@ -386,6 +398,7 @@ export function buildIntent(raw: RawIntent, catalog: StageDef[], now: number): I
       segments,
       workMs: sum('work'),
       waitMs: sum('wait'),
+      idleMs: sum('idle'),
       revisions: tm?.revisions ?? 0,
       waitingSince: status === 'awaiting' ? (lastWait?.from ?? gates.get(`${row.slug}|`)?.since) : undefined,
       lastFeedback: tm?.lastFeedback,
@@ -522,6 +535,7 @@ export function buildIntent(raw: RawIntent, catalog: StageDef[], now: number): I
             ? 'running'
             : 'unknown';
   const unitStage = f('Unit Stage');
+  const waiting = attention.some((a) => a.kind === 'approval' || a.kind === 'ask');
 
   return {
     dirName: raw.dirName,
@@ -533,7 +547,8 @@ export function buildIntent(raw: RawIntent, catalog: StageDef[], now: number): I
     done,
     planned,
     currentStage: status === 'running' || status === 'parked' ? (unitStage && defs.has(unitStage) ? unitStage : current) : undefined,
-    waiting: attention.some((a) => a.kind === 'approval' || a.kind === 'ask'),
+    waiting,
+    quiet: status === 'running' && !waiting && lastSpell?.to === openEnd ? { since: lastSpell.from, ended: lastSpell.ended } : undefined,
     updatedAt: parseTime(f('Last Updated')) ?? lastEventAt,
     path: raw.path,
     statePath: raw.statePath,
@@ -557,6 +572,7 @@ export function buildIntent(raw: RawIntent, catalog: StageDef[], now: number): I
     totals: {
       workMs: stages.reduce((n, s) => n + s.workMs, 0),
       waitMs: stages.reduce((n, s) => n + s.waitMs, 0),
+      idleMs: stages.reduce((n, s) => n + s.idleMs, 0),
       revisions: stages.reduce((n, s) => n + s.revisions, 0),
       decisions: feed.filter(isDecision).length,
       outputs,
@@ -567,7 +583,6 @@ export function buildIntent(raw: RawIntent, catalog: StageDef[], now: number): I
   };
 }
 
-/** The decision log as Markdown, for pasting into meeting notes. */
 /** The options that were turned down. Empty when the answer does not clearly match one of them. */
 export function notChosen(x: FeedItem): string[] {
   if (!x.options?.length || !x.detail) return [];
@@ -577,6 +592,7 @@ export function notChosen(x: FeedItem): string[] {
   return picked.length === 1 ? x.options.filter((o) => o !== picked[0]) : [];
 }
 
+/** The decision log as Markdown, for pasting into meeting notes. */
 export function decisionsMarkdown(intent: IntentView): string {
   const keep = intent.feed.filter((x) => isDecision(x) || x.kind === 'skipped');
   const lines = [`# Decision log: ${intent.label}`, ''];
