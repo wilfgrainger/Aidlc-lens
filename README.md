@@ -20,7 +20,7 @@ Lens is an independent project. It is not made or endorsed by AWS.
 
 ## Install
 
-Build the `.vsix` yourself (see below), or download it from the [latest CI run](https://github.com/wilfgrainger/Aidlc-lens/actions) (GitHub sign-in needed, and CI downloads expire). Then in VS Code run **Extensions: Install from VSIX…** from the Command Palette.
+Download the `.vsix` from the [latest release](https://github.com/wilfgrainger/Aidlc-lens/releases/latest), or build it yourself (see below). Then in VS Code run **Extensions: Install from VSIX…** from the Command Palette.
 
 Needs VS Code 1.85 or later.
 
