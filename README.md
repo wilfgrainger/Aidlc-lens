@@ -36,9 +36,9 @@ No AI-DLC project to hand? Run **AI-DLC Lens: Show Demo Data** from the Command 
 | **Dashboard: Journey** | Every stage in every phase. Click a stage for its outputs, timings and history |
 | **Dashboard: Timeline** | Time the AI spent working against time spent waiting on people |
 | **Dashboard: Decisions** | The decision log. **Copy as Markdown** puts it on your clipboard for meeting notes |
-| **Dashboard: Outputs** | Every document, searchable |
+| **Dashboard: Outputs** | Every document, searchable, with a preview beside the list |
 | **Dashboard: Guide** | AI-DLC explained in plain English, for people new to it |
-| **Presenter mode** | Bigger text for a shared screen or a mob session |
+| **Presenter mode** | One full screen for the room: what is happening, the question and its options, and how long it has been waiting |
 
 | Journey | Timeline |
 |---|---|

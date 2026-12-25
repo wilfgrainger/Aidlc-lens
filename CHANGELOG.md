@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0
+
+- **Now** leads with one thing: what is happening, a button to read the document that needs approval, and a live clock. Anything else outstanding is listed once, beside it.
+- **Presenter mode** is its own full-screen layout, with the question and its options large enough for a room. Press Esc to leave.
+- **Outputs** shows a preview beside a compact list, with finished stages closed until you open them.
+- One bar for AI time against waiting time replaces the row of six tiles.
+- The sidebar has the same "Read" button, and keyboard focus is kept when the page updates.
+
 ## 0.2.0
 
 Checked against a real AI-DLC 2.12 workflow run in Claude Code, and corrected to match what the framework actually records.

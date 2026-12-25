@@ -5,6 +5,7 @@ import { decisionsMarkdown } from './core/build';
 import { phaseName } from './core/catalog';
 import { loadSnapshot } from './core/scan';
 import type { Artifact, IntentSummary, Snapshot, StageStatus, StageView } from './core/types';
+import demoFiles from './demo-files.json';
 import demoData from './demo.json';
 
 /**
@@ -42,6 +43,10 @@ type Node =
   | { t: 'intent'; intent: IntentSummary }
   | { t: 'health'; label: string; value: string; level: string; path?: string }
   | { t: 'info'; label: string };
+
+/** Enough for any document a person would read; longer files are cut and opened in the editor instead. */
+const PREVIEW_CHARS = 200_000;
+const PREVIEW_BYTES = 5_000_000;
 
 const readable = (a: Artifact) => a.kind === 'key' || a.kind === 'output';
 
@@ -212,19 +217,44 @@ class Lens implements vscode.Disposable {
     }
   }
 
+  /**
+   * The real path of a file, or undefined if it is missing or outside the workspace folder.
+   * Links are resolved first, so a link inside the workspace cannot point at a file outside it.
+   */
+  private async inside(file: string): Promise<{ full?: string; missing?: boolean }> {
+    if (!this.root) return {};
+    try {
+      const [full, home] = await Promise.all([fs.realpath(path.resolve(file)), fs.realpath(this.root)]);
+      return (full + path.sep).startsWith(home + path.sep) ? { full } : {};
+    } catch {
+      return { missing: true };
+    }
+  }
+
+  /** The text of an output, for the preview pane. */
+  async preview(file: string): Promise<{ text?: string; clipped?: boolean; error?: string }> {
+    if (this.demo) {
+      const text = (demoFiles as Record<string, string>)[file];
+      return text === undefined ? { error: 'There is no demo text for this file.' } : { text };
+    }
+    const { full } = await this.inside(file);
+    if (!full) return { error: 'This file could not be read. It may have been moved.' };
+    try {
+      if ((await fs.stat(full)).size > PREVIEW_BYTES) return { error: 'This file is too large to preview. Open it to read it.' };
+      const text = await fs.readFile(full, 'utf8');
+      if (text.includes('\0')) return { error: 'This file is not text, so it cannot be previewed.' };
+      return { text: text.slice(0, PREVIEW_CHARS), clipped: text.length > PREVIEW_CHARS };
+    } catch {
+      return { error: 'This file could not be read. It may have been moved.' };
+    }
+  }
+
   /** Open a file from the workspace. Paths from the webview are checked against the workspace folder first. */
   async open(file: string, line?: number, asText = false) {
     if (this.demo) return void vscode.window.showInformationMessage('This is demo data, so there is no file to open.');
-    if (!this.root) return;
-    // Resolve links first, so a link inside the workspace cannot point this at a file outside it.
-    let full: string;
-    let home: string;
-    try {
-      [full, home] = await Promise.all([fs.realpath(path.resolve(file)), fs.realpath(this.root)]);
-    } catch {
-      return void vscode.window.showWarningMessage(`Could not open ${path.basename(file)}. It may have been moved.`);
-    }
-    if (!(full + path.sep).startsWith(home + path.sep)) return;
+    const { full, missing } = await this.inside(file);
+    if (missing) return void vscode.window.showWarningMessage(`Could not open ${path.basename(file)}. It may have been moved.`);
+    if (!full) return;
     const uri = vscode.Uri.file(full);
     const preview = vscode.workspace.getConfiguration('aidlcLens').get<string>('openMarkdownAs', 'preview') === 'preview';
     try {
@@ -273,6 +303,11 @@ class Lens implements vscode.Disposable {
         case 'open':
           if (typeof m.path === 'string') void this.open(m.path, typeof m.line === 'number' ? m.line : undefined);
           break;
+        case 'preview': {
+          const file = m.path;
+          if (typeof file === 'string') void this.preview(file).then((p) => webview.postMessage({ type: 'preview', path: file, ...p }));
+          break;
+        }
         case 'command':
           if (typeof m.id === 'string' && OWN_COMMANDS.has(m.id)) void vscode.commands.executeCommand(m.id);
           break;
@@ -476,7 +511,7 @@ export async function activate(ctx: vscode.ExtensionContext) {
 
   await lens.start();
   // Read-only handle for other extensions and for the end-to-end test.
-  return { snapshot: () => lens.snap, refresh: () => lens.refresh() };
+  return { snapshot: () => lens.snap, refresh: () => lens.refresh(), preview: (file: string) => lens.preview(file) };
 }
 
 export function deactivate() {}

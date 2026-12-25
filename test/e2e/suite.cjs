@@ -46,6 +46,16 @@ exports.run = async () => {
   await until(() => vscode.window.tabGroups.all.some((g) => g.tabs.some((t) => /components\.md/.test(t.label))), 'the waiting output to open');
   log('opens the output that is waiting for approval');
 
+  const waiting = it.attention[0].path;
+  assert.match((await api.preview(waiting)).text, /Stock service/);
+  const outside = path.join(path.dirname(root), 'outside.md');
+  fs.writeFileSync(outside, 'secret');
+  assert.deepStrictEqual(Object.keys(await api.preview(outside)), ['error'], 'a file outside the workspace is refused');
+  assert.ok((await api.preview(path.join(root, '..', 'outside.md'))).error);
+  assert.ok((await api.preview(path.join(root, 'missing.md'))).error);
+  fs.rmSync(outside);
+  log('previews an output, and refuses files outside the workspace');
+
   await vscode.commands.executeCommand('aidlcLens.copyDecisions');
   assert.match(await vscode.env.clipboard.readText(), /# Decision log: Target Architecture[\s\S]*Scope Definition sent back/);
   log('copies the decision log');

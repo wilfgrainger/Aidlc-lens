@@ -2,7 +2,7 @@
   "name": "aidlc-lens",
   "displayName": "AI-DLC Lens",
   "description": "A live, strictly read-only window onto AI-DLC workflows: what's happening now, what needs you, every output and every decision.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "publisher": "aidlc-lens",
   "license": "MIT",
   "engines": {
@@ -248,7 +248,7 @@
           {
             "id": "present",
             "title": "Share it with the room",
-            "description": "Presenter mode makes the text big enough for a shared screen.\n[Open in presenter mode](command:aidlcLens.presenter)",
+            "description": "Presenter mode fills the screen with what is happening now and what the room needs to answer.\n[Open in presenter mode](command:aidlcLens.presenter)",
             "media": {
               "markdown": "media/walkthrough/present.md"
             },

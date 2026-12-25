@@ -3,6 +3,8 @@ import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildIntent, decisionsMarkdown } from '../src/core/build';
+import { splitAttention, stopwatch } from '../src/core/lead';
+import { renderMarkdown } from '../src/ui/markdown';
 import { BUILT_IN_STAGES } from '../src/core/catalog';
 import { stagesFromGraph } from '../src/core/catalog';
 import { countQuestions, mergeAudit, parseAudit, parseRegistry, parseState, registryMatches } from '../src/core/parse';
@@ -187,6 +189,44 @@ describe('audit shapes seen in a real AI-DLC run', () => {
 it('only treats a line-start [Answer]: outside code blocks as an answer slot', () => {
   const q = countQuestions('Leave blank to skip: [Answer]:\n```\n[Answer]:\n```\n## Q1. [Dev] Real one?\n[Answer]:\n');
   expect(q).toMatchObject({ total: 1, open: 1, firstOpenLine: 6, items: [{ q: 'Real one?', a: '' }] });
+});
+
+describe('what comes first on screen', () => {
+  const view = (status: string, kinds: [string, string?][], currentStage = 'b') =>
+    ({ status, currentStage, attention: kinds.map(([kind, stage]) => ({ kind, stage, title: `${kind} ${stage}` })) }) as unknown as Parameters<typeof splitAttention>[0];
+  const titles = (v: ReturnType<typeof view>) => ({ lead: splitAttention(v).lead?.title, rest: splitAttention(v).rest.map((a) => a.title) });
+
+  it('leads with the current stage, and never lists the lead twice', () => {
+    expect(titles(view('running', [['approval', 'a'], ['ask', 'b'], ['questions', 'b']]))).toEqual({ lead: 'ask b', rest: ['approval a', 'questions b'] });
+    expect(titles(view('running', [['approval', 'a'], ['questions', 'b']]))).toEqual({ lead: 'approval a', rest: ['questions b'] });
+    expect(titles(view('running', [['questions', 'b']]))).toEqual({ lead: undefined, rest: ['questions b'] });
+  });
+  it('puts being parked ahead of anything left open, and asks nothing of finished work', () => {
+    expect(titles(view('parked', [['approval', 'b'], ['parked', 'b']]))).toEqual({ lead: 'parked b', rest: ['approval b'] });
+    expect(titles(view('complete', [['ask', 'b']])).lead).toBeUndefined();
+  });
+  it('shows seconds only while they matter', () => {
+    expect([0, 65_000, 3_599_999, 3_840_000, 200 * 3_600_000].map(stopwatch)).toEqual(['0:00', '1:05', '59:59', '1h 04m', '8d 8h']);
+  });
+});
+
+describe('preview renderer', () => {
+  it('renders the Markdown that AI-DLC documents use', () => {
+    const html = renderMarkdown('---\ntitle: x\n---\n# Title\n\nSome **bold** and `a_b_c` text.\n\n- one\n  - nested\n- [x] done\n\n2. second\n\n| A | B |\n|---|---|\n| 1 | `x` |\n\n```ts\nconst a = 1 < 2;\n```\n> note\n');
+    expect(html).not.toContain('title: x');
+    for (const part of ['md-h1', '<strong>bold</strong>', '<code>a_b_c</code>', 'md-in1">nested', '☑ done', 'value="2">second', '<th>A</th>', '<td><code>x</code></td>', 'const a = 1 &lt; 2;', '<blockquote>note']) expect(html).toContain(part);
+  });
+  it('never lets a file add its own tags, attributes or links', () => {
+    const evil = '<img src=x onerror=alert(1)>';
+    const html = renderMarkdown([`# ${evil}`, evil, `- ${evil}`, `> ${evil}`, `| ${evil} |`, '|---|', `| ${evil} |`, '```" onclick="x', evil, '```', `[${evil}](javascript:alert(1))`, `![a](${'x"onerror="y'})`, `\`${evil}\``].join('\n'));
+    expect(html).not.toMatch(/<(img|a|script|svg|iframe)\b/i);
+    expect(html).not.toMatch(/<[^>]*\bon\w+=/i);
+    expect(html).not.toContain('javascript:');
+  });
+  it('copes with an unfinished file', () => {
+    expect(renderMarkdown('```\nstill writing')).toContain('still writing');
+    expect(renderMarkdown('')).toBe('');
+  });
 });
 
 it('never imports an API that can change files', () => {
